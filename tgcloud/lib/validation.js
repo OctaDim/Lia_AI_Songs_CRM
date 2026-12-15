@@ -84,6 +84,7 @@ export function validateDraft(value) {
   const receipt = value.receipt;
   const materials = value.clientMaterials;
   const upload = (entry) => object(entry) && string(entry.id) && optional(entry.readyAt, nonnegative)
+    && optional(entry.warningMessageId, positiveId)
     && optional(entry.result, (result) => ["accepted", "invalid", "overflow"].includes(result))
     && Array.isArray(entry.members) && entry.members.every((member) => positiveId(member?.source)
       && optional(member.file, (file) => storedFile(file) && file.source === member.source));

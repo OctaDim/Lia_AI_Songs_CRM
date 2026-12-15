@@ -220,6 +220,27 @@ export function createBot({
     }
   }
 
+  async function discardOverflowWarnings(row) {
+    if (row.data.step !== "date") return;
+    const ids = new Set(row.data.clipUploads?.filter((upload) => upload.result === "overflow")
+      .map((upload) => upload.warningMessageId).filter(positiveId));
+    if (ids.size === 0) return;
+    const messageIds = [...ids];
+    for (let offset = 0; offset < messageIds.length; offset += 100) {
+      try {
+        await api.deleteMessages({ chat_id: row.client_id, message_ids: messageIds.slice(offset, offset + 100) });
+      } catch (error) {
+        console.warn("Не удалось убрать предупреждение о лимите материалов", error.code);
+        return;
+      }
+    }
+    const latest = await store.latest(row.client_id);
+    if (latest?.id !== row.id) return;
+    const clipUploads = latest.data.clipUploads.map((upload) => ids.has(upload.warningMessageId)
+      ? { ...upload, warningMessageId: null } : upload);
+    await store.save(latest, { ...latest.data, clipUploads });
+  }
+
   async function show(chatId, { fresh = false, notice, applicationId } = {}) {
     const row = await store.latest(chatId);
     if (!row || (applicationId != null && row.id !== applicationId)) return;
@@ -306,6 +327,7 @@ export function createBot({
             && await store.setPanel(row, row.panel_id, replyKeyboard, previousHelper, { clipHintPanel: clipHint })) {
             await discardPrompts(chatId, [reviewImageId]);
           }
+          await discardOverflowWarnings(row);
           return;
         }
       }
@@ -348,6 +370,7 @@ export function createBot({
     await discardPrompts(chatId, [previousPanel, startMessageId, ...submittedTextIds,
       keyboardChanged ? previousHelper : null, replyKeyboard ? null : newHelper,
       currentReviewImageId === reviewImageId ? null : reviewImageId], previousPanel);
+    await discardOverflowWarnings(row);
   }
 
   async function restartApplication(chatId, previous, startMessageId) {
@@ -453,6 +476,7 @@ export function createBot({
 
       if ((await store.latest(row.client_id))?.id !== id) return;
       let reported = Boolean(upload.reported);
+      let warningMessageId;
       let retryAt = null;
       try {
         if (upload.result !== "accepted") {
@@ -460,7 +484,8 @@ export function createBot({
             const warning = upload.result === "overflow"
               ? `Пакет не прикреплён. ${MATERIAL_LIMIT_TEXT} Остальные материалы можно отправить исполнителю позже.`
               : "Пакет не прикреплён. Отправьте фотографии, видео или документы.";
-            await send(row.client_id, `⚠️ ${warning}`);
+            const sent = await send(row.client_id, `⚠️ ${warning}`);
+            if (upload.result === "overflow") warningMessageId = sent.message_id;
             reported = true;
           }
           try {
@@ -477,18 +502,26 @@ export function createBot({
       }
 
       const latest = await store.latest(row.client_id);
-      if (latest?.id !== id) return;
-      const current = firstPendingUpload(latest.data);
-      if (current?.id !== upload.id || current.result !== upload.result) continue;
+      const current = latest?.id === id ? firstPendingUpload(latest.data) : null;
+      if (current?.id !== upload.id || current.result !== upload.result) {
+        if (warningMessageId) await discardPrompts(row.client_id, [warningMessageId]);
+        if (latest?.id !== id) return;
+        continue;
+      }
       const changed = current.members.length !== upload.members.length || current.readyAt !== upload.readyAt;
       const readyAt = changed ? current.readyAt : retryAt;
       const members = readyAt === null && reported ? sources.map((source) => ({ source })) : current.members;
       const clipUploads = latest.data.clipUploads.map((entry) => entry === current
-        ? { ...current, readyAt, reported: reported || current.reported, members }
+        ? { ...current, readyAt, reported: reported || current.reported, members,
+          warningMessageId: current.warningMessageId ?? warningMessageId }
         : entry);
       const displayedFilesVersion = latest.data.displayedFilesVersion === latest.version
         ? latest.version + 1 : latest.data.displayedFilesVersion;
-      if (!await store.save(latest, { ...latest.data, displayedFilesVersion, clipUploads })) continue;
+      const saved = await store.save(latest, { ...latest.data, displayedFilesVersion, clipUploads });
+      if (warningMessageId && (!saved || current.warningMessageId)) {
+        await discardPrompts(row.client_id, [warningMessageId]);
+      }
+      if (saved) await discardOverflowWarnings({ ...latest, data: { ...latest.data, clipUploads } });
     }
   }
 

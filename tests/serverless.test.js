@@ -2198,9 +2198,19 @@ test("an overflowing clip album is rejected atomically and all its messages are 
   const deleted = f.calls.filter((m) => m.method === "deleteMessages").flatMap((m) => m.message_ids);
   for (const msg of [photo, video, document]) assert.ok(deleted.includes(msg.message_id));
   assert.ok(before.data.files.every((file) => !deleted.includes(file.source)));
+  const warningId = (await f.store.latest(CLIENT)).data.clipUploads[0].warningMessageId;
+  assert.ok(Number.isSafeInteger(warningId));
+  assert.ok(!deleted.includes(warningId));
+  const beforeCalendar = f.calls.length;
+  f.restart();
   await f.press("next");
   assert.equal((await f.store.latest(CLIENT)).data.step, "date");
   assert.equal(warnings().length, 1);
+  const transition = f.calls.slice(beforeCalendar);
+  const calendar = transition.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
+  const removed = transition.findIndex((call) => call.method === "deleteMessages" && call.message_ids.includes(warningId));
+  assert.ok(calendar >= 0 && removed > calendar);
+  assert.equal((await f.store.latest(CLIENT)).data.clipUploads[0].warningMessageId, null);
 });
 
 test("clip albums use their full size and are processed in arrival order", async (t) => {
