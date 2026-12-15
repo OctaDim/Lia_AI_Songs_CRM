@@ -160,6 +160,41 @@ const documents = (count) => Array.from({ length: count }, (_, index) => ({
 
 const isMaterialPackage = (request) => request.rich_message?.html.includes("Материалы к заявке №");
 
+test("one working chat receives all fifty uploaded files and can acknowledge the order", async (t) => {
+  const f = fixture(t, { owner: PERFORMER, performer: PERFORMER });
+  await f.begin("slideshow");
+  const files = documents(50);
+  for (const [index, file] of files.entries()) {
+    const extension = index >= 40 ? "avi" : "txt";
+    await f.bot.message(f.input({ document: { file_id: file.fileId, file_name: `material-${index + 1}.${extension}` } }));
+  }
+  assert.match(f.panel().text, /Фото и документы — 40/);
+  assert.match(f.panel().text, /Видео — 10/);
+  await f.press("next");
+  await f.press("date:2026-12-25");
+  await f.press("submit");
+  const { id } = await f.store.latest(CLIENT);
+  await f.drain();
+  await f.drainPerformer();
+  await f.drainReceipts();
+
+  const order = await f.store.application(id);
+  assert.equal(order.summary_id, null);
+  const packages = f.calls.filter(isMaterialPackage);
+  assert.equal(packages.length, 1);
+  assert.equal(packages[0].chat_id, PERFORMER);
+  assert.equal(packages[0].reply_parameters.message_id, order.data.performerSummary.messageId);
+  assert.deepEqual(packages[0].rich_message.media.map(({ media }) => media.media), files.map(({ fileId }) => fileId));
+  const notices = () => f.calls.filter((call) => /^Исполнитель получил заявку/.test(call.text ?? ""));
+  assert.equal(notices().length, 0);
+  await f.acknowledge(id);
+  await f.acknowledge(id);
+  await f.drainReceipts();
+  assert.equal(notices().length, 1);
+  assert.equal(notices()[0].chat_id, CLIENT);
+  assert.equal(notices()[0].reply_parameters.message_id, order.data.receipt.summaryMessageId);
+});
+
 test("each working recipient gets fifty documents in one reply to their own summary", async (t) => {
   const f = fixture(t);
   const files = documents(50);

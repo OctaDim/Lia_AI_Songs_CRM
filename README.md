@@ -20,6 +20,8 @@ npm start -- --token-file data/test-bot.token --db data/lia-test.sqlite3
 
 The first client submits 40 non-video files and 10 videos. Send the videos as files to exercise document classification. The second client submits an order with a different answer and a different file. In each working chat, match both summaries and all material messages by order number and by the reply to that chat's summary. Check the 50 files in order, including any fallback parts sent by the bot. Each client should see their own summary and then one acknowledgement after the performer confirms that order.
 
+With one client and one performer, use the performer's ID for both roles in the isolated test instance. Run the first order and check a single working summary, its material package, and one client acknowledgement. The second client and the separate owner copies remain open for full acceptance.
+
 ## Telegram Serverless
 
 Telegram Serverless deploys the JavaScript handlers, tasks, libraries and SQLite schema under `tgcloud/`. `tgcloud.jsonc` declares the recovery task schedule. Runtime dependencies come from the platform SDK. The Node.js polling adapter under `local/` is for local use.
