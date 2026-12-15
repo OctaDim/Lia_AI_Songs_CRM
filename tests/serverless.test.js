@@ -1851,6 +1851,13 @@ test("local Bot API transport polls messages and callbacks and acknowledges offs
     return Response.json({ ok: true, result });
   });
   await runLocal({ api, db, shutdown, owner: OWNER, performer: PERFORMER, logger: { info() {}, warn() {} } });
+  const welcomePhoto = requests.find((r) => r.method === "sendPhoto").params.photo;
+  const jpeg = Buffer.from(await welcomePhoto.arrayBuffer());
+  const baselineFrame = jpeg.indexOf(Uint8Array.of(0xff, 0xc0));
+  assert.ok(baselineFrame > 0);
+  const height = jpeg.readUInt16BE(baselineFrame + 5);
+  const width = jpeg.readUInt16BE(baselineFrame + 7);
+  assert.equal(width * 3, height * 4, "the welcome banner uses a 4:3 landscape canvas");
   assert.deepEqual(requests.filter((r) => r.method === "getUpdates").map((r) => r.params.offset),
     [undefined, 101, 102, 103]);
   const services = requests.find((r) => r.method === "sendMessage").params.text;
