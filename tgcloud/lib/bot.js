@@ -3,8 +3,8 @@ import {
   button, BUTTON_ACCENT, clearFiles, minskNow, move, nextError, OCCASIONS, OPTIONS, orderQuote, render,
   REVIEW_HEADING, selectDate, summary, TEXT_FIELDS, TEXT_KEYBOARD_HINTS, WISH_STYLES,
 } from "./form.js";
-import { attachment, exceedsMaterialLimits, MATERIAL_LIMIT_TEXT } from "./materials.js";
-import { missingSummary, sendMaterialPart } from "./material-delivery.js";
+import { attachment, exceedsMaterialLimits, MATERIAL_LIMIT_TEXT, visibleUploadMessage } from "./materials.js";
+import { missingSummary, restoreUploadPart, sendMaterialPart } from "./material-delivery.js";
 import { checkedTelegramApi, incomingCallback, incomingMessage, positiveId } from "./validation.js";
 
 const NO_PREVIEW = { is_disabled: true };
@@ -98,8 +98,8 @@ function callbackChange(draft, row, action, query, now, timestamp, materialsEnab
   } else if (action === "back") {
     move(draft, -1, now, materialsEnabled);
   } else if (action === "clear" && draft.step === "files") {
-    const originals = draft.files.filter((file) => !file.sourceRemoved).map((file) => file.source);
-    draft.clearedMaterialMessageIds = [...(draft.clearedMaterialMessageIds ?? []), ...originals];
+    const visible = draft.files.map(visibleUploadMessage).filter(positiveId);
+    draft.clearedMaterialMessageIds = [...(draft.clearedMaterialMessageIds ?? []), ...visible];
     clearFiles(draft);
   } else if (action === "clear" && draft.step === "wishes") {
     delete draft.answers.wishes;
@@ -239,7 +239,7 @@ export function createBot({
     return false;
   }
 
-  async function discardMaterialMessages(row) {
+  async function discardMaterialMessages(row, { hideUploads = row.data.step === "date" || row.data.step === "review" } = {}) {
     const { step, files, clipUploads, fileLimitWarnings, clearedMaterialMessageIds } = row.data;
     const messages = [...(clearedMaterialMessageIds ?? [])];
     if (step === "date" || step === "review") {
@@ -247,9 +247,7 @@ export function createBot({
         .map((upload) => upload.warningMessageId).filter(positiveId);
       messages.push(...overflowWarnings, ...(fileLimitWarnings ?? []));
     }
-    if (step === "review") {
-      messages.push(...files.filter((file) => !file.sourceRemoved).map((file) => file.source));
-    }
+    if (hideUploads) messages.push(...files.map(visibleUploadMessage).filter(positiveId));
     const messageIds = [...new Set(messages)];
     const removed = new Set();
     for (let offset = 0; offset < messageIds.length; offset += 100) {
@@ -272,7 +270,7 @@ export function createBot({
     await discardPrompts(row.client_id, [warningId]);
   }
 
-  async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null } = {}) {
+  async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null, uploadRestore = false } = {}) {
     const row = await store.latest(chatId);
     if (!row || (applicationId != null && row.id !== applicationId)) return;
     if (row.data.receipt?.dueAt != null) return;
@@ -280,6 +278,7 @@ export function createBot({
     const startMessageId = row.data.startMessageId ?? null;
     const submittedTextIds = row.data.submittedTextIds ?? [];
     const step = row.data.step;
+    if (!uploadRestore && row.data.clientMaterials?.restoreUploads && clientMaterialsPending(row.data)) return;
     const pendingUpload = step === "files" ? firstPendingUpload(row.data) : null;
     if (uploadPanel) {
       if (pendingUpload?.id !== uploadPanel.id || pendingUpload.readyAt !== uploadPanel.readyAt
@@ -704,8 +703,14 @@ export function createBot({
         draft, row, action ?? "", query, minskNow(timestamp), Math.floor(timestamp / 1000), materialsEnabled,
       );
       if (error) return answer(query, error);
-      const obsoletePackage = !submission && draft.step !== "review" ? row.data.clientMaterials : null;
-      if (obsoletePackage) delete draft.clientMaterials;
+      const previousMaterials = row.data.clientMaterials;
+      const obsoletePackage = !submission && draft.step !== "review" && !previousMaterials?.restoreUploads
+        ? previousMaterials : null;
+      if (obsoletePackage || previousMaterials?.restoreUploads) delete draft.clientMaterials;
+      const restoringUploads = row.data.step === "date" && draft.step === "files" && draft.files.length > 0;
+      if (restoringUploads) {
+        draft.clientMaterials = { restoreUploads: true, filesSent: 0, messageIds: [], dueAt: epoch() };
+      }
       if (marksChoice(row.data, action ?? "")) {
         // The longer deadline recovers a selection if the process stops while marking its button.
         const selection = { action, next: draft, notice, readyAt: clock() + 30_000 };
@@ -727,6 +732,7 @@ export function createBot({
         return;
       }
       if (obsoletePackage) await discardPrompts(chatId, obsoletePackage.messageIds);
+      if (restoringUploads) return queueClientMaterials(row.id);
       return show(chatId, { fresh: row.data.step === "terms", notice, applicationId: row.id });
     }
     return answer(query, "Анкета обновляется. Нажмите ещё раз.");
@@ -929,11 +935,12 @@ export function createBot({
   async function deliverClientMaterials(input) {
     const id = input?.id;
     if (!positiveId(id)) return;
-    const order = await store.claimClientMaterials(id, epoch());
+    let order = await store.claimClientMaterials(id, epoch());
     if (!order) return;
     const chatId = order.client_id;
     const delivery = order.data.clientMaterials;
-    if (order.data.step !== "review") {
+    const restoring = order.data.step === "files" && delivery.restoreUploads;
+    if (order.data.step !== "review" && !restoring) {
       // Older drafts could queue a package while leaving the materials step.
       const calendar = { ...order.data, answers: { ...order.data.answers } };
       if (calendar.step === "files") {
@@ -946,25 +953,45 @@ export function createBot({
       }
       return;
     }
+    if (restoring && delivery.filesSent === 0 && order.data.files.some((file) => visibleUploadMessage(file) != null)) {
+      // Calendar cleanup can still be in flight when the client presses Back.
+      await discardMaterialMessages(order, { hideUploads: true });
+      const latest = await store.application(id);
+      if (latest?.data.clientMaterials?.leaseUntil !== delivery.leaseUntil) return;
+      order = latest;
+    }
     const attempt = deliveryAttempt(order, "materials");
     let next = { ...delivery, dueAt: epoch(), sendState: null };
+    let draft = null;
     let unavailable = false;
     let delay = 0;
     try {
       if (delivery.filesSent === order.data.files.length) {
         const lastPart = Math.max(...delivery.messageIds);
-        await show(chatId, { fresh: (order.panel_id ?? 0) < lastPart, notice: delivery.notice, applicationId: id });
-        next.dueAt = null;
+        await show(chatId, { fresh: (order.panel_id ?? 0) < lastPart, notice: delivery.notice, applicationId: id,
+          uploadRestore: restoring });
+        if (restoring) next = null;
+        else next.dueAt = null;
       } else {
-        const part = await sendMaterialPart({ api, ship: attempt.ship, makeFile: makeMaterialFile,
-          order, chatId, offset: delivery.filesSent, groupSize: delivery.groupSize, preview: true });
-        unavailable = part.unavailable === true;
+        const request = { api, ship: attempt.ship, order, offset: delivery.filesSent, groupSize: delivery.groupSize };
+        const part = restoring ? await restoreUploadPart(request)
+          : await sendMaterialPart({ ...request, makeFile: makeMaterialFile, chatId, preview: true });
+        unavailable = !restoring && part.unavailable === true;
         next = unavailable ? null : {
           ...next,
           filesSent: delivery.filesSent + part.count,
           groupSize: part.groupSize,
           messageIds: [...delivery.messageIds, ...part.messages.map((message) => message.message_id)],
         };
+        if (restoring && part.unavailable) next.notice = "Часть материалов не удалось показать. Файлы сохранены в анкете.";
+        if (restoring && part.messages.length) {
+          const files = [...order.data.files];
+          for (const [index, message] of part.messages.entries()) {
+            const position = delivery.filesSent + index;
+            files[position] = { ...files[position], sourceRemoved: true, restoredMessageId: message.message_id };
+          }
+          draft = { ...order.data, files };
+        }
       }
     } catch (error) {
       delay = Math.max(error.parameters?.retry_after ?? 0, 5);
@@ -974,7 +1001,7 @@ export function createBot({
         console.warn("Пакет клиента ожидает повторной отправки", id, error.code);
       }
     }
-    if (!await store.finishClientMaterials(order, next)) return;
+    if (!await store.finishClientMaterials(order, next, draft)) return;
     if (unavailable) {
       await discardPrompts(chatId, delivery.messageIds);
       return show(chatId, { applicationId: id, notice: "Не удалось собрать пакет материалов. Вложения сохранены в анкете." });
@@ -982,7 +1009,7 @@ export function createBot({
     if (attempt.uncertain) {
       return show(chatId, { applicationId: id, notice: "Доставка пакета не подтверждена. Вложения сохранены в анкете." });
     }
-    if (next.dueAt != null) await queueClientMaterials(id, delay);
+    if (next?.dueAt != null) await queueClientMaterials(id, delay);
   }
 
   function summaryButtons(order, contact, side) {

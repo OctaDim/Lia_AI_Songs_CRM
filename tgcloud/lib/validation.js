@@ -63,6 +63,7 @@ function storedFile(file) {
   return object(file) && MEDIA_TYPES.has(file.kind) && string(file.fileId) && positiveId(file.source)
     && (file.size == null || nonnegative(file.size))
     && optional(file.sourceRemoved, (removed) => typeof removed === "boolean")
+    && optional(file.restoredMessageId, positiveId)
     && [file.name, file.mimeType, file.caption].every((value) => value == null || typeof value === "string");
 }
 
@@ -104,6 +105,7 @@ export function validateDraft(value) {
         || !optional(performer.groupSize, groupSize) || !optional(performer.sendState, sendState)))
       || (materials != null && (!object(materials) || !nonnegative(materials.filesSent)
         || materials.filesSent > value.files.length || !Array.isArray(materials.messageIds)
+        || !optional(materials.restoreUploads, (restore) => typeof restore === "boolean")
         || !materials.messageIds.every(positiveId) || !optional(materials.dueAt, nonnegative)
         || !optional(materials.notice, string)
         || !optional(materials.leaseUntil, nonnegative) || !optional(materials.groupSize, groupSize)

@@ -317,13 +317,13 @@ test("all upload batches are packaged in attachment order immediately before the
   }
 });
 
-test("returning from the calendar keeps albums, and clearing materials deletes all of them", async (t) => {
+test("the calendar hides uploads and Back restores the same albums and singles before the counter", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const { id } = await f.store.latest(CLIENT);
   const sendAlbum = async (group) => {
     const album = [
-      f.input({ media_group_id: group, document: { file_id: `${group}-document` } }),
+      f.input({ media_group_id: group, caption: "Фото для песни", photo: [{ file_id: `${group}-photo` }] }),
       f.input({ media_group_id: group, video: { file_id: `${group}-video` } }),
     ];
     for (const file of album) await f.bot.message(file);
@@ -332,27 +332,85 @@ test("returning from the calendar keeps albums, and clearing materials deletes a
     return album;
   };
   const first = await sendAlbum("first-album");
+  const single = f.input({ document: { file_id: "lyrics" } });
+  await f.bot.message(single);
   const start = f.calls.length;
   const deleted = () => f.calls.slice(start).filter((call) => call.method === "deleteMessages"
     && call.chat_id === CLIENT).flatMap(({ message_ids }) => message_ids);
   await f.press("next");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
+  assert.ok([...first, single].every(({ message_id }) => deleted().includes(message_id)));
+  assert.equal(f.calls.slice(start).some((call) => call.method === "sendMediaGroup" || call.method === "sendDocument"), false);
+  const beforeReturn = f.calls.length;
+  f.restart();
   await f.press("back");
-  assert.match(f.panel().text, /🗂 Фото и документы — 1\n🎬 Видео — 1\n📦 Всего — 2/);
-  assert.ok(first.every(({ message_id }) => !deleted().includes(message_id)));
+  assert.match(f.panel().text, /🗂 Фото и документы — 2\n🎬 Видео — 1\n📦 Всего — 3/);
+  const returned = f.calls.slice(beforeReturn);
+  const albumCall = returned.findIndex((call) => call.method === "sendMediaGroup");
+  const singleCall = returned.findIndex((call) => call.method === "sendDocument" && call.document === "lyrics");
+  const counterCall = returned.findIndex((call) => call.photo === "clip-hint-file");
+  assert.ok(albumCall >= 0 && albumCall < singleCall && singleCall < counterCall);
+  assert.deepEqual(returned[albumCall].media, [
+    { type: "photo", media: "first-album-photo", caption: "Фото для песни" },
+    { type: "video", media: "first-album-video" },
+  ]);
   assert.equal(f.calls.slice(start).filter(isMaterialPackage).length, 0);
 
   const second = await sendAlbum("second-album");
-  assert.match(f.panel().text, /🗂 Фото и документы — 2\n🎬 Видео — 2\n📦 Всего — 4/);
-  assert.ok([...first, ...second].every(({ message_id }) => !deleted().includes(message_id)));
+  assert.match(f.panel().text, /🗂 Фото и документы — 3\n🎬 Видео — 2\n📦 Всего — 5/);
+  const restored = (await f.store.latest(CLIENT)).data.files.slice(0, 3).map((file) => file.restoredMessageId);
+  assert.ok(restored.every((id) => Number.isSafeInteger(id) && id < f.panel().message_id));
+  await f.press("next");
+  assert.ok([...restored, ...second.map(({ message_id }) => message_id)].every((id) => deleted().includes(id)));
+  const back = f.callback("back");
+  await Promise.all([f.bot.callback(back), f.bot.callback(back)]);
+  await f.drainClientMaterials();
+  const current = (await f.store.latest(CLIENT)).data.files.map((file) => file.restoredMessageId);
+  assert.equal(new Set(current).size, 5);
+  assert.ok(current.every((id) => id < f.panel().message_id && !deleted().includes(id)));
   await f.press("clear");
-  assert.ok([...first, ...second].every(({ message_id }) => deleted().includes(message_id)));
+  assert.ok(current.every((id) => deleted().includes(id)));
   assert.match(f.panel().text, /🗂 Фото и документы — 0\n🎬 Видео — 0\n📦 Всего — 0/);
   await f.bot.message(first[0]);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
   await f.press("next");
   await f.press("date:2026-12-25");
   assert.equal(f.calls.slice(start).filter(isMaterialPackage).length, 0);
+});
+
+test("upload restoration resumes after a restart without resending a confirmed album", async (t) => {
+  const f = fixture(t);
+  await f.begin("photo");
+  const { id } = await f.store.latest(CLIENT);
+  for (const index of [1, 2]) {
+    await f.bot.message(f.input({ media_group_id: "docs", document: { file_id: `document-${index}` } }));
+  }
+  f.advance(2);
+  await f.bot.finishClipUploads({ id });
+  await f.bot.message(f.input({ document: { file_id: "lyrics" } }));
+  await f.press("next");
+  const calendar = f.panel().message_id;
+  f.rejectOnce("sendDocument", (request) => request.document === "lyrics",
+    { code: 429, parameters: { retry_after: 12 } });
+  await f.bot.callback(f.callback("back"));
+  await f.bot.deliverClientMaterials(f.clientMaterialJobs.shift().input);
+  await f.bot.deliverClientMaterials(f.clientMaterialJobs.shift().input);
+  const partial = (await f.store.latest(CLIENT)).data;
+  assert.equal(partial.clientMaterials.filesSent, 2);
+  assert.equal(f.panel().message_id, calendar);
+  assert.ok(partial.files.slice(0, 2).every((file) => Number.isSafeInteger(file.restoredMessageId)));
+
+  f.restart();
+  f.clientMaterialJobs.length = 0;
+  f.advance(12);
+  await f.bot.deliverPendingClientMaterials();
+  await f.drainClientMaterials();
+  const complete = (await f.store.latest(CLIENT)).data;
+  assert.deepEqual(complete.files.slice(0, 2), partial.files.slice(0, 2));
+  assert.equal(complete.clientMaterials, null);
+  assert.equal(f.calls.filter((call) => call.method === "sendMediaGroup").length, 1);
+  assert.ok(f.panel().message_id > complete.files[2].restoredMessageId);
+  assert.match(f.panel().text, /📦 Всего — 3/);
 });
 
 test("cleared album messages are retried after Telegram throttles deletion and the bot restarts", async (t) => {
@@ -382,7 +440,7 @@ test("cleared album messages are retried after Telegram throttles deletion and t
   assert.deepEqual(data.files, []);
 });
 
-test("uploads removed before the review can still be packaged after a retry", async (t) => {
+test("uploads hidden in the calendar can still be packaged after a retry", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const originals = [];
@@ -396,8 +454,8 @@ test("uploads removed before the review can still be packaged after a retry", as
   f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT,
     { code: 429, parameters: { retry_after: 30 } });
   await f.press("next");
-  assert.ok(f.calls.every((call) => originals.every((messageId) => !call.message_ids?.includes(messageId))));
-  assert.ok((await f.store.latest(CLIENT)).data.files.every((file) => !file.sourceRemoved));
+  assert.ok(f.calls.some((call) => originals.every((messageId) => call.message_ids?.includes(messageId))));
+  assert.ok((await f.store.latest(CLIENT)).data.files.every((file) => file.sourceRemoved));
   await f.bot.callback(f.callback("date:2026-12-25"));
   f.advance(1);
   await f.bot.advanceChoice({ id });
@@ -2296,7 +2354,7 @@ test("disabled uploads are skipped for every service and existing attachments ar
   f.restart();
   await f.bot.callback(oldButton);
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
-  assert.deepEqual((await f.store.latest(CLIENT)).data.files, files);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files, [{ ...files[0], sourceRemoved: true }]);
   assert.ok(f.calls.every((call) => call.photo !== "clip-hint-file"));
 });
 
@@ -2348,11 +2406,9 @@ test("clip upload stops at forty photos and documents", async (t) => {
   const calendar = transition.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
   const removed = transition.findIndex((call) => call.message_ids?.includes(warning));
   assert.ok(calendar >= 0 && removed > calendar);
-  assert.ok(files.every(({ source }) => transition.every((call) => !call.message_ids?.includes(source))));
+  assert.ok(files.every(({ source }) => transition[removed].message_ids.includes(source)));
   assert.deepEqual((await f.store.latest(CLIENT)).data.fileLimitWarnings, []);
   await f.press("date:2026-12-25");
-  assert.ok(files.every(({ source }) => f.calls.slice(start + transition.length)
-    .some((call) => call.message_ids?.includes(source))));
   assert.ok(f.calls.slice(start).every((call) => !call.text?.includes("Превышен лимит")));
   const packageMessage = f.calls.slice(start).find(isMaterialPackage);
   assert.equal(packageMessage.rich_message.media.length, 40);

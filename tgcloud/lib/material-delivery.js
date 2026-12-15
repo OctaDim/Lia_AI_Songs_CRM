@@ -1,3 +1,5 @@
+import { visibleUploadMessage } from "./materials.js";
+
 const MEBIBYTE = 1024 * 1024;
 const DOWNLOAD_LIMIT = 20 * MEBIBYTE;
 // Bound the bytes held for one request. Stored file IDs do not use this budget.
@@ -44,6 +46,40 @@ function escapedCaption(caption) {
 
 function fileCaption(label, caption) {
   return [...(caption ? `${label}\n${caption}` : label)].slice(0, 1024).join("");
+}
+
+export async function restoreUploadPart({ api, ship, order, offset, groupSize }) {
+  const { files, clipUploads } = order.data;
+  const first = files[offset];
+  if (visibleUploadMessage(first) != null) return { count: 1, messages: [] };
+  const album = clipUploads?.find((upload) => upload.id.startsWith("album:")
+    && upload.members.some((member) => member.source === first.source));
+  const sources = new Set(album?.members.map(({ source }) => source));
+  const group = [first];
+  for (const file of files.slice(offset + 1, offset + (groupSize ?? ALBUM_LIMIT))) {
+    if (!sources.has(file.source) || visibleUploadMessage(file) != null
+      || (file.kind === "document") !== (first.kind === "document")) break;
+    group.push(file);
+  }
+  const target = { chat_id: order.client_id };
+  if (group.length > 1) {
+    const media = group.map(({ kind, fileId, caption }) => ({ type: kind, media: fileId, ...(caption && { caption }) }));
+    try {
+      const messages = await ship(() => api.sendMediaGroup({ ...target, media }));
+      return { count: group.length, messages };
+    } catch (error) {
+      if (!formatRejected(error)) throw error;
+      return { count: 0, messages: [], groupSize: 1 };
+    }
+  }
+  const { kind, fileId, caption } = first;
+  try {
+    const message = await ship(() => api[FILE_METHODS[kind]]({ ...target, [kind]: fileId, ...(caption && { caption }) }));
+    return { count: 1, messages: [message] };
+  } catch (error) {
+    if (!formatRejected(error)) throw error;
+    return { count: 1, messages: [], unavailable: true };
+  }
 }
 
 export async function sendMaterialPart({ api, ship, makeFile, order, chatId, summaryId, offset, groupSize, preview = false }) {

@@ -148,7 +148,12 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
     },
 
     async markMaterialMessagesRemoved(row, ids) {
-      const files = row.data.files.map((file) => ids.has(file.source) ? { ...file, sourceRemoved: true } : file);
+      const files = row.data.files.map((file) => {
+        const { restoredMessageId, source } = file;
+        if (ids.has(restoredMessageId)) return { ...file, restoredMessageId: null };
+        if (ids.has(source)) return { ...file, sourceRemoved: true };
+        return file;
+      });
       const uploads = (row.data.clipUploads ?? []).map((upload) => ids.has(upload.warningMessageId)
         ? { ...upload, warningMessageId: null } : upload);
       const warnings = (row.data.fileLimitWarnings ?? []).filter((id) => !ids.has(id));

@@ -3,6 +3,10 @@ const VIDEO_EXTENSION = /\.(mp4|mov|avi|mkv|webm|m4v|mts)$/i;
 export const MATERIAL_LIMITS = { photosAndDocuments: 40, videos: 10, total: 50 };
 export const MATERIAL_LIMIT_TEXT = "До 40 фото и документов, до 10 видео, всего до 50 файлов.";
 
+export function visibleUploadMessage(file) {
+  return file.restoredMessageId ?? (file.sourceRemoved ? null : file.source);
+}
+
 export function isVideo(file) {
   return file.kind === "video" || (file.kind === "document" && (
     file.media === "video" || /^video\//i.test(file.mimeType ?? "") || VIDEO_EXTENSION.test(file.name ?? "")
