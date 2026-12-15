@@ -10,13 +10,23 @@ Run `npm start` from the repository root. The local adapter starts polling after
 
 Verify local behavior with `npm test`. The suite uses temporary SQLite databases and a substitute for the Telegram API. It exercises the real JavaScript handlers, queue transitions, attachment limits, and authorization checks. The tests do not require a Bot API token.
 
+## Live acceptance through the Bot API
+
+Configure the owner and performer IDs for two distinct test recipients. Save the separate test bot's token in the ignored file `data/test-bot.token`, readable only by its owner. Once both recipients and two separate client accounts have opened that bot, start the local adapter with its own database.
+
+```sh
+npm start -- --token-file data/test-bot.token --db data/lia-test.sqlite3
+```
+
+The first client submits 40 non-video files and 10 videos. Send the videos as files to exercise document classification. The second client submits an order with a different answer and a different file. In each working chat, match both summaries and all material messages by order number and by the reply to that chat's summary. Check the 50 files in order, including any fallback parts sent by the bot. Each client should see their own summary and then one acknowledgement after the performer confirms that order.
+
 ## Telegram Serverless
 
 Telegram Serverless deploys the JavaScript handlers, tasks, libraries and SQLite schema under `tgcloud/`. `tgcloud.jsonc` declares the recovery task schedule. Runtime dependencies come from the platform SDK. The Node.js polling adapter under `local/` is for local use.
 
 Before switching a bot to Serverless, enable the feature in BotFather and configure the bot's private KV key `lia-songs:roles` with numeric `owner` and `performer` values. A temporary task run through the authenticated CLI can write the record with `kv.set`. Keep the temporary task out of the deployed module set. Check the bound bot and the schema migration before deploying the handlers. Stop the previous polling process before switching to the platform-managed webhook. Migrate working data only after the migration scope is agreed and rehearsed.
 
-Once test access is available, verify two client chats, two working recipients, a complete 50-file package, and the fallback for Telegram rejections. The local V8 SDK substitute checks the deployment module graph. The live queue, multipart payload size, and Telegram rendering need platform verification. [Telegram Serverless](https://core.telegram.org/bots/serverless/)
+The live Bot API checks can run before Serverless access. After access is granted, repeat them on Serverless and verify the platform-managed queue, SQLite, webhook, and multipart payload. The local V8 SDK substitute checks the deployment module graph. [Telegram Serverless](https://core.telegram.org/bots/serverless/)
 
 ## Interrupted delivery
 
