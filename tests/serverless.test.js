@@ -2529,6 +2529,54 @@ test("the album limit warning follows the current counter, hides in the calendar
   assert.equal(f.calls.slice(toReview).filter(isWarning).length, 0);
 });
 
+test("clearing materials removes the album warning until a new album is rejected", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const { id } = await f.store.latest(CLIENT);
+  const attachVideos = async (group) => {
+    for (let index = 0; index < 9; index++) {
+      await f.bot.message(f.input({ video: { file_id: `${group}-accepted-${index}` } }));
+    }
+    const album = [1, 2].map((index) => f.input({
+      media_group_id: group, video: { file_id: `${group}-overflow-${index}` },
+    }));
+    for (const file of album) await f.bot.message(file);
+    f.advance(2);
+    await f.bot.finishClipUploads({ id });
+    return album;
+  };
+  const isWarning = (call) => call.method === "sendMessage" && call.text?.startsWith("⚠️ Пакет не прикреплён.");
+  const navigation = () => f.panel().reply_markup.inline_keyboard.map((row) => row.map(({ text, callback_data }) => ({
+    text, action: callback_data.split("|")[1],
+  }))).filter((row) => row.some(({ action }) => action !== "clear"));
+
+  const rejected = await attachVideos("first");
+  const before = (await f.store.latest(CLIENT)).data;
+  const warningId = before.clipUploads.find((upload) => upload.id === "album:first").warningMessageId;
+  assert.ok(before.files.at(-1).source < f.panel().message_id && f.panel().message_id < warningId);
+  assert.match(f.panel().text, /📦 Всего — 9/);
+  const initialNavigation = navigation();
+  const start = f.calls.length;
+  await f.press("clear");
+  assert.ok(f.calls.slice(start).some((call) => call.method === "deleteMessages" && call.message_ids.includes(warningId)));
+  assert.match(f.panel().text, /🗂 Фото и документы — 0\n🎬 Видео — 0\n📦 Всего — 0/);
+  assert.deepEqual(navigation(), initialNavigation);
+
+  await f.press("next");
+  f.restart();
+  await f.press("back");
+  for (const file of rejected) await f.bot.message(file);
+  await f.bot.finishClipUploads({ id });
+  assert.match(f.panel().text, /📦 Всего — 0/);
+  assert.equal(f.calls.slice(start).filter(isWarning).length, 0);
+  assert.equal(f.calls.slice(start).some((call) => call.method === "sendMediaGroup" || call.method === "sendVideo"), false);
+
+  await attachVideos("second");
+  const nextWarning = (await f.store.latest(CLIENT)).data.clipUploads.find((upload) => upload.id === "album:second");
+  assert.ok(nextWarning.warningMessageId > f.panel().message_id);
+  assert.equal(f.calls.slice(start).filter(isWarning).length, 1);
+});
+
 test("review retries removal of a warning the calendar could not delete", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");

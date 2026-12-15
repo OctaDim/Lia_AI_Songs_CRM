@@ -43,6 +43,10 @@ function lastPendingUpload(draft, id) {
   return !draft.clipUploads.some((upload) => upload.id !== id && upload.readyAt != null);
 }
 
+function hasActiveAlbumWarning(upload) {
+  return upload?.result === "overflow" && !upload.warningDismissed;
+}
+
 function stageUpload(draft, msg, item, now) {
   const source = msg.message_id;
   if (source <= draft.clearedFilesAt || draft.files.some((file) => file.source === source)) return false;
@@ -100,6 +104,11 @@ function callbackChange(draft, row, action, query, now, timestamp, materialsEnab
     move(draft, -1, now, materialsEnabled);
   } else if (action === "clear" && draft.step === "files") {
     const visible = draft.files.map(visibleUploadMessage).filter(positiveId);
+    draft.clipUploads = draft.clipUploads?.map((upload) => {
+      if (!hasActiveAlbumWarning(upload)) return upload;
+      if (positiveId(upload.warningMessageId)) visible.push(upload.warningMessageId);
+      return { ...upload, warningMessageId: null, warningDismissed: true };
+    });
     draft.clearedMaterialMessageIds = [...(draft.clearedMaterialMessageIds ?? []), ...visible];
     clearFiles(draft);
   } else if (action === "clear" && draft.step === "wishes") {
@@ -244,7 +253,7 @@ export function createBot({
     const { step, files, clipUploads, fileLimitWarnings, clearedMaterialMessageIds } = row.data;
     const messages = [...(clearedMaterialMessageIds ?? [])];
     if (step === "date" || step === "review") {
-      const overflowWarnings = (clipUploads ?? []).filter((upload) => upload.result === "overflow")
+      const overflowWarnings = (clipUploads ?? []).filter(hasActiveAlbumWarning)
         .map((upload) => upload.warningMessageId).filter(positiveId);
       messages.push(...overflowWarnings, ...(fileLimitWarnings ?? []));
     }
@@ -276,10 +285,10 @@ export function createBot({
     if (row?.id !== applicationId || row.data.step !== "files" || !positiveId(row.panel_id)) return;
     if (expectedPanelId == null ? clientMaterialsPending(row.data) : row.panel_id !== expectedPanelId) return;
     const panelId = row.panel_id;
-    const warnings = (row.data.clipUploads ?? []).filter((upload) => upload.result === "overflow");
+    const warnings = (row.data.clipUploads ?? []).filter(hasActiveAlbumWarning);
     for (const { id } of warnings) {
       const upload = row.data.clipUploads.find((entry) => entry.id === id);
-      if (upload?.result !== "overflow" || upload.warningMessageId > row.panel_id) continue;
+      if (!hasActiveAlbumWarning(upload) || upload.warningMessageId > row.panel_id) continue;
       const { message_id: warningMessageId } = await send(chatId, ALBUM_LIMIT_WARNING);
       const clipUploads = row.data.clipUploads.map((entry) => entry === upload ? { ...entry, warningMessageId } : entry);
       const clearedMaterialMessageIds = [...(row.data.clearedMaterialMessageIds ?? [])];
@@ -735,7 +744,7 @@ export function createBot({
         ? previousMaterials : null;
       if (obsoletePackage || previousMaterials?.restoreUploads) delete draft.clientMaterials;
       const restoringUploads = row.data.step === "date" && draft.step === "files"
-        && (draft.files.length > 0 || draft.clipUploads?.some((upload) => upload.result === "overflow"));
+        && (draft.files.length > 0 || draft.clipUploads?.some(hasActiveAlbumWarning));
       if (restoringUploads) {
         draft.clientMaterials = { restoreUploads: true, filesSent: 0, messageIds: [], dueAt: epoch() };
       }
