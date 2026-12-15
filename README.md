@@ -22,6 +22,14 @@ The first client submits 40 non-video files and 10 videos. Send the videos as fi
 
 With one client and one performer, use the performer's ID for both roles in the isolated test instance. Run the first order and check a single working summary, its material package, and one client acknowledgement. The second client and the separate owner copies remain open for full acceptance.
 
+## GitHub Actions
+
+The [bot workflow](.github/workflows/bot-ci.yml) builds the archive on an Ubuntu 24.04 runner and uploads it under **Actions → Artifacts**. A second job downloads that exact artifact, verifies its SHA-256, then runs the CLI and the full JavaScript suite from the extracted archive on Node.js 22. Pushes, pull requests to `main`, and manual runs check their own workflow SHA. Pushes with changes confined to the two harness inbox directories are skipped. Release tags still run the checks.
+
+A live test run uses the same verified artifact. On `main`, start the workflow manually with **Run the dedicated test bot for up to 6 hours** enabled. To test a reviewed revision before merging, use a `bot-test-*` tag on that revision. The `bot-test` GitHub environment needs the secrets `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`, and `TELEGRAM_PERFORMER_ID` for a test bot. Pause any other poller using that test token for the duration of the run. The log line `Получение обновлений Telegram работает.` confirms polling.
+
+The hosted job has a 360-minute limit. The bot runs for up to 355 minutes to leave time for setup and graceful shutdown. Pilot runs use a fresh SQLite database on the runner. Use synthetic orders because the database expires with the job.
+
 ## Telegram Serverless
 
 Telegram Serverless deploys the JavaScript handlers, tasks, libraries and SQLite schema under `tgcloud/`. `tgcloud.jsonc` declares the recovery task schedule. Runtime dependencies come from the platform SDK. The Node.js polling adapter under `local/` is for local use.

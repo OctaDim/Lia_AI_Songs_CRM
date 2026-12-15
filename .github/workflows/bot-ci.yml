@@ -1,0 +1,138 @@
+name: LIA SONGS bot CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*', 'bot-test-*']
+    paths-ignore:
+      - 'harness/common/inbox/**'
+      - 'harness/project/inbox/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_bot:
+        description: Run the dedicated test bot for up to 6 hours
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build bot artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Archive runtime from the run revision
+        run: |
+          mkdir -p "$RUNNER_TEMP/bot-package"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/bot-package/lia-songs-bot.tar.gz" "$GITHUB_SHA" \
+            package.json package-lock.json local tgcloud tgcloud.jsonc
+          cd "$RUNNER_TEMP/bot-package"
+          sha256sum lia-songs-bot.tar.gz > lia-songs-bot.tar.gz.sha256
+      - name: Upload bot artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lia-songs-bot-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bot-package/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify packaged bot
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/bot-package
+      - name: Test the extracted artifact against the checkout fixtures
+        run: |
+          runtime="$RUNNER_TEMP/bot-runtime"
+          mkdir -p "$runtime/assets"
+          cd "$RUNNER_TEMP/bot-package"
+          sha256sum --check --strict lia-songs-bot.tar.gz.sha256
+          tar -xzf lia-songs-bot.tar.gz -C "$runtime"
+          cp -R "$GITHUB_WORKSPACE/tests" "$runtime/"
+          cp "$GITHUB_WORKSPACE/assets/lia-clip-attachment-hint.png" "$runtime/assets/"
+          cd "$runtime"
+          npm start -- --help
+          npm test
+
+  run-test-bot:
+    name: Run test bot
+    needs: [build, verify]
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_bot)
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/bot-test-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: bot-test
+    concurrency:
+      group: lia-songs-test-bot
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/bot-package
+      - name: Extract the verified artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/bot-runtime"
+          cd "$RUNNER_TEMP/bot-package"
+          sha256sum --check --strict lia-songs-bot.tar.gz.sha256
+          tar -xzf lia-songs-bot.tar.gz -C "$RUNNER_TEMP/bot-runtime"
+      - name: Run the polling bot with temporary SQLite
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TELEGRAM_PERFORMER_ID: ${{ secrets.TELEGRAM_PERFORMER_ID }}
+        run: |
+          : "${TELEGRAM_BOT_TOKEN:?Missing bot-test secret TELEGRAM_BOT_TOKEN}"
+          : "${TELEGRAM_OWNER_ID:?Missing bot-test secret TELEGRAM_OWNER_ID}"
+          : "${TELEGRAM_PERFORMER_ID:?Missing bot-test secret TELEGRAM_PERFORMER_ID}"
+
+          log="$RUNNER_TEMP/bot-test.log"
+          cd "$RUNNER_TEMP/bot-runtime"
+          umask 077
+          if timeout --signal=TERM --kill-after=30s 355m npm start -- --db "$RUNNER_TEMP/bot-test/bot.sqlite3" \
+            2>&1 | tee "$log"; then
+            echo "::error::The bot exited before the pilot ended."
+            exit 1
+          else
+            status=("${PIPESTATUS[@]}")
+          fi
+
+          if [[ "${status[0]}" != 124 || "${status[1]}" != 0 ]]; then
+            echo "::error::The bot or log stream failed during the pilot."
+            exit 1
+          fi
+          if ! grep -Fq 'Получение обновлений Telegram работает.' "$log"; then
+            echo "::error::The bot never successfully polled Telegram."
+            exit 1
+          fi
