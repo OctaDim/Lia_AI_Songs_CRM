@@ -1,10 +1,31 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "../local/database.js";
+import { CLIP_HINT_FILENAME, clipHintImageBytes } from "../tgcloud/lib/clip-hint-image.js";
+import { SUMMARY_FILENAME, summaryImageBytes } from "../tgcloud/lib/summary-image.js";
+import { WELCOME_FILENAME, welcomeImageBytes } from "../tgcloud/lib/welcome/image.js";
+
+test("the three active Telegram illustrations match the specification byte for byte", () => {
+  const expected = [
+    ["lia-songs-welcome.jpg", WELCOME_FILENAME, welcomeImageBytes(),
+      "50e4ac9cc0a338a3135adfcf68c3b731dcaf4416a404b19a7ab27ae806a3fa7d"],
+    ["lia-clip-attachment-hint.jpg", CLIP_HINT_FILENAME, clipHintImageBytes(),
+      "2e6630de7d8b3f29287f07095e14307d2c714202536c023dfcadf23c58bc9a6b"],
+    ["lia-order-summary.jpg", SUMMARY_FILENAME, summaryImageBytes(),
+      "b933c6ebbe369688720226ebcde4a0f28559bc2cfe429404f084b3b185ddf5df"],
+  ];
+  for (const [filename, actualFilename, bytes, sha256] of expected) {
+    assert.equal(actualFilename, filename);
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), sha256, filename);
+  }
+  const sourceHint = readFileSync(new URL("../assets/lia-clip-attachment-hint.jpg", import.meta.url));
+  assert.deepEqual(Buffer.from(clipHintImageBytes()), sourceHint);
+});
 
 test("Serverless loads deployment modules and invokes both handlers and the scheduled task with only its SDK", async (t) => {
   const root = fileURLToPath(new URL("../tgcloud/", import.meta.url));
@@ -69,7 +90,9 @@ test("Serverless loads deployment modules and invokes both handlers and the sche
   assert.equal(sent.length, 1);
   assert.equal(sent[0].chat_id, 42);
   assert.match(sent[0].caption, /Условия заказа/);
-  assert.ok(sent[0].photo.bytes.length > 0);
+  assert.equal(sent[0].photo.name, "lia-songs-welcome.jpg");
+  assert.equal(sent[0].photo.type, "image/jpeg");
+  assert.deepEqual(Buffer.from(sent[0].photo.bytes), Buffer.from(welcomeImageBytes()));
   await load("handlers/callback_query.js")({ id: "invalid", from: {}, data: "new-order:1" });
   await load("tasks/deliverPendingOrders.js")();
   for (const file of files.filter((file) => path.dirname(file) === path.join(root, "tasks")

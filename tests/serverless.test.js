@@ -2825,3 +2825,237 @@ test("replaying a saved text answer recovers the next screen after a send failur
   assert.equal(data.answers.recipient, undefined);
   assert.equal(data.displayedTextId, input.message_id);
 });
+
+test("the welcome, options, calendar and review retain the exact texts and button rows", async (t) => {
+  const f = fixture(t);
+  const back = ["↩ Вернуться"];
+  const home = ["🏠 В начало"];
+  const navigation = [back, home];
+  const keyboard = () => f.panel().reply_markup.inline_keyboard.map((row) => row.map(({ text }) => text));
+  const labels = (text, rows) => {
+    assert.equal(f.panel().text, text);
+    assert.deepEqual(keyboard(), rows);
+  };
+  await f.bot.message(f.input({ text: "/start" }));
+  labels([
+    "<b>🎁 Здравствуйте!</b> Здесь можно заказать песню, мультфильм или ролик из фото.",
+    "📋 <b>Условия заказа</b>:",
+    "💳 <b>Предоплата</b> — 50%.",
+    "📅 <b>Срок изготовления</b> — 1–2 недели.\n⚡ <b>Срочный заказ за день</b> — +30 BYN / +1000 ₽.",
+    "✍️ <b>Согласование песни</b>\nТекст высылаю на согласование в течение недели. Для срочных заказов договариваемся о сроке отдельно.",
+    "🎙 <b>Озвучка</b>\nПесни только с озвучкой. Минусовку не делаю.",
+    "🎨 <b>Внешность в мультфильме</b>\nПерсонажи могут отличаться от фотографий. Сходство на 100% не гарантируется.",
+    "📨 <b>Заявка и дедлайн</b>\nОтветы и материалы получит исполнитель. После получения заявки он подтвердит, сможет ли выполнить её к вашему дедлайну.",
+  ].join("\n\n"), [["🤝 Принимаю условия"]]);
+  const welcomeId = f.panel().message_id;
+  f.rejectOnce("editMessageText", (request) => request.message_id === welcomeId,
+    { code: 400, description: "Bad Request: there is no text in the message to edit" });
+  const transitionStart = f.calls.length;
+  await f.press("next");
+  labels([
+    "Что хотите заказать?", "", "• Песня в MP3 — 70 BYN / 2000 ₽",
+    "• Песня + видео с одной фотографией — 95 BYN / 3000 ₽",
+    "• Песня + клип из фото и видео — 120 BYN / 3800 ₽",
+    "• Мультфильм + песня — цена зависит от длительности.",
+    "• Отдельный ролик из фото — цена по согласованию.",
+  ].join("\n"), [
+    ["🎧 Песня в MP3"], ["🖼 Песня + 1 фото"], ["🎬 Песня + клип"],
+    ["🎞 Мультфильм + песня"], ["📷 Ролик из фото"], ...navigation,
+  ]);
+  const transition = f.calls.slice(transitionStart);
+  const service = transition.findIndex((call) => call.method === "sendMessage" && call.text.startsWith("Что хотите"));
+  const removeWelcome = transition.findIndex((call) => call.message_ids?.includes(welcomeId));
+  assert.ok(service >= 0 && removeWelcome > service);
+
+  await f.press("option:cartoon");
+  const durations = ["⏱ 1–1,5 мин — 85 BYN / 2800 ₽", "⏱ 1,5–2 мин — 120 BYN / 3400 ₽",
+    "⏱ 2–2,5 мин — 150 BYN / 4200 ₽", "⏱ 2,5–3 мин — 180 BYN / 5000 ₽"];
+  labels(["Выберите длительность мультфильма.", "", ...durations].join("\n"),
+    [...durations.map((label) => [label]), ...navigation]);
+  await f.press("option:medium");
+  labels("В какой валюте удобнее оплатить?", [["🇧🇾 Белорусские руб"], ["🇷🇺 Российские руб"], ...navigation]);
+  await f.press("option:RUB");
+  labels("Выберите обычный или срочный заказ. Доплата за срочность — 30 BYN / 1000 ₽.",
+    [["🗓 Обычный — 1–2 недели"], ["⚡ Срочный — за день"], ...navigation]);
+  await f.press("option:normal");
+  await f.press("occasion:none");
+  await f.press("recipient:none");
+  await f.press("story:none");
+  await f.press("wishes:skip");
+  labels([
+    "📎 Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF.",
+    "", "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
+    "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
+    "", "🗂 Фото и документы — 0", "🎬 Видео — 0", "📦 Всего — 0",
+  ].join("\n"), [["↩ Вернуться", "➡ Дальше"], home]);
+  await f.press("next");
+  const grid = keyboard();
+  assert.equal(f.panel().text, "К какой дате нужна готовая работа?\nМеняйте месяц и год стрелками или нажмите на месяц для выбора из списка.");
+  await f.press("months");
+  labels("К какой дате нужна готовая работа?\nВыберите месяц.", [
+    ["\u2800", "📆 2026", "▶"],
+    ["× Январь", "× Февраль", "× Март"], ["× Апрель", "× Май", "× Июнь"],
+    ["× Июль", "× Август", "× Сентябрь"], ["× Октябрь", "× Ноябрь", "✅ Декабрь"],
+    ["↩ Вернуться к календарю"], home,
+  ]);
+  await f.press("days");
+  assert.deepEqual(keyboard(), grid);
+  await f.press("date:2026-12-25");
+  labels([
+    "👉 Обязательно проверьте заявку перед отправкой", "",
+    "🎁 Услуга — Мультфильм + песня, 1,5–2 мин", "📅 Срок создания песни — 25.12.2026", "⏱️ Заказ — обычный",
+    "", "┄┄┄┄┄┄┄┄", "", "💰 Цена — 3400 ₽", "💳 Предоплата — 1700 ₽", "💱 Валюта — ₽",
+    "", "┄┄┄┄┄┄┄┄", "", "🎉 Повод — Просто так", "👤 Для кого — Просто так",
+    "", "┄┄┄┄┄┄┄┄", "", "📝 История — Просто так", "", "🎵 Пожелания — не указаны", "📎 Материалы — 0",
+    "", "Анкета принята. Отправьте анкету исполнителю. Исполнитель подтвердит, сможет ли он выполнить работу к указанному сроку.",
+  ].join("\n"), [["↩ Вернуться", "📨 Отправить заявку"], home]);
+  assert.equal(f.panel().photo, "summary-file");
+});
+
+test("an unsupported album member rejects the whole upload and preserves the accepted files", async (t) => {
+  const f = fixture(t);
+  await f.begin("mp3");
+  await f.bot.message(f.input({ document: { file_id: "already-accepted" } }));
+  const original = await f.store.latest(CLIENT);
+  const album = [
+    f.input({ media_group_id: "mixed", photo: [{ file_id: "valid-member" }] }),
+    f.input({ media_group_id: "mixed", audio: { file_id: "unsupported-audio" } }),
+  ];
+  const start = f.calls.length;
+  for (const message of album) await f.bot.message(message);
+  f.advance(2);
+  await f.bot.finishClipUploads({ id: original.id });
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files, original.data.files);
+  assert.equal(f.panel().message_id, original.panel_id);
+  const calls = f.calls.slice(start);
+  assert.equal(calls.filter(({ text }) => text === "⚠️ Пакет не прикреплён. Отправьте фотографии, видео или документы.").length, 1);
+  assert.ok(calls.some((call) => call.method === "deleteMessages"
+    && album.every(({ message_id }) => call.message_ids.includes(message_id))));
+  for (const message of album) await f.bot.message(message);
+  assert.equal(f.calls.slice(start).length, calls.length);
+});
+
+test("a rejected restore album falls back to singles and keeps the unavailable file in the draft", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const { id } = await f.store.latest(CLIENT);
+  for (const name of ["unavailable", "available"]) {
+    await f.bot.message(f.input({ media_group_id: "documents", document: { file_id: name } }));
+  }
+  f.advance(2);
+  await f.bot.finishClipUploads({ id });
+  await f.press("next");
+  f.rejectOnce("sendMediaGroup", (call) => call.chat_id === CLIENT, { code: 413 });
+  f.rejectOnce("sendDocument", (call) => call.document === "unavailable", { code: 400 });
+  const start = f.calls.length;
+  await f.press("back");
+  const calls = f.calls.slice(start);
+  const album = calls.findIndex((call) => call.method === "sendMediaGroup");
+  const missing = calls.findIndex((call) => call.document === "unavailable");
+  const available = calls.findIndex((call) => call.document === "available");
+  const counter = calls.findIndex((call) => call.photo === "clip-hint-file");
+  assert.ok(album >= 0 && album < missing && missing < available && available < counter);
+  assert.match(f.panel().text, /^Часть материалов не удалось показать\. Файлы сохранены в анкете\./);
+  assert.match(f.panel().text, /📦 Всего — 2/);
+  const { data } = await f.store.latest(CLIENT);
+  assert.deepEqual(data.files.map(({ fileId }) => fileId), ["unavailable", "available"]);
+  assert.equal(data.files[0].restoredMessageId, undefined);
+  assert.ok(data.files[1].restoredMessageId < f.panel().message_id);
+  assert.equal(data.clientMaterials, null);
+});
+
+test("working delivery uses the original media type or identifies a missing file before the summary", async (t) => {
+  const f = fixture(t);
+  const files = [
+    { kind: "photo", media: "image", source: 1, fileId: "original-photo" },
+    { kind: "document", media: "document", source: 2, fileId: "missing-document", name: "lyrics.txt" },
+  ];
+  const id = await submitWithMaterials(f, files);
+  const ownerOnly = ({ chat_id }) => chat_id === OWNER;
+  const formatFailure = { code: 413 };
+  f.rejectOnce("sendRichMessage", ownerOnly, formatFailure);
+  f.rejectOnce("sendMediaGroup", ownerOnly, formatFailure);
+  f.rejectOnce("sendDocument", ownerOnly, formatFailure);
+  f.rejectOnce("sendDocument", ({ chat_id, document }) => chat_id === OWNER && document === "missing-document", { code: 400 });
+  await f.drain();
+  const working = f.calls.filter(ownerOnly);
+  const found = working.findIndex((call) => call.method === "sendPhoto" && call.photo === "original-photo");
+  const missing = working.findIndex((call) => call.method === "sendMessage" && call.text ===
+    `Материалы к заявке №${id} • с файла 2. Не удалось доставить файл №2. Попросите клиента отправить его повторно.`);
+  const summary = working.findIndex((call) => isOrderSummary(call, OWNER, id));
+  assert.ok(found >= 0 && found < missing && missing < summary);
+  assert.equal(working[found].caption, `Материалы к заявке №${id}`);
+  assert.equal(working.some((call) => call.method === "copyMessage"), false);
+  assert.equal((await f.store.application(id)).files_sent, 2);
+});
+
+test("final summaries retain the role-specific text, button order and acceptance state", async (t) => {
+  const f = fixture(t);
+  const id = await submitWithMaterials(f, []);
+  await f.drainReceipts();
+  await f.drainPerformer();
+  await f.drain();
+  const shared = [
+    "🎁 Услуга — <b>Отдельный ролик из фото</b>", "📅 Срок создания песни — <b>25.12.2026</b>", "⏱️ Заказ — <b>обычный</b>",
+    "", "┄┄┄┄┄┄┄┄", "", "💰 Цена — <b>По согласованию</b>", "💳 Предоплата — <b>50% после согласования стоимости</b>",
+    "💱 Валюта — <b>BYN</b>", "", "┄┄┄┄┄┄┄┄", "", "🎉 Повод — <b>День рождения</b>", "👤 Для кого — <b>Для мамы Анны</b>",
+    "", "┄┄┄┄┄┄┄┄", "", "📝 История — <b>История о путешествии</b>", "", "🎵 Пожелания — <b>не указаны</b>",
+    "📎 Материалы — <b>0</b>", "", "Условия приняты. Исполнитель подтвердит, сможет ли выполнить работу к указанному сроку.",
+  ];
+  for (const [chatId, contact, action] of [
+    [CLIENT, "Чат с исполнителем", "✨ Новый заказ"],
+    [PERFORMER, "Чат с клиентом", "❇️ Подтвердить получение"],
+    [OWNER, "Открыть чат с клиентом", null],
+  ]) {
+    const sent = f.calls.find((call) => isOrderSummary(call, chatId, id));
+    const fields = chatId === CLIENT ? shared : [`👤 Клиент — <b>Клиент (ID ${CLIENT})</b>`, "", "┄┄┄┄┄┄┄┄", "", ...shared];
+    assert.equal(sent.photo, "summary-file");
+    assert.equal(sent.caption, [
+      `<b>Новая заявка №${id}</b>`, "", ...fields, "", `Чтобы открыть личный чат, нажмите «${contact}» под этой сводкой.`,
+    ].join("\n"));
+    const expectedRows = [[{ text: `💬 ${contact}`, style: "danger" }]];
+    if (action) expectedRows.push([{ text: action, style: chatId === PERFORMER ? "success" : "danger" }]);
+    assert.deepEqual(sent.reply_markup.inline_keyboard.map((row) => row.map(({ text, style }) => ({ text, style }))), expectedRows);
+  }
+  const start = f.calls.length;
+  await f.acknowledge(id);
+  await f.drainPerformer();
+  await f.drainReceipts();
+  const tail = f.calls.slice(start);
+  const markup = tail.find((call) => call.chat_id === PERFORMER && call.method === "editMessageReplyMarkup");
+  assert.deepEqual(markup.reply_markup.inline_keyboard[1], [{ text: "✅ Подтверждение отправлено", disabled: {}, style: "success" }]);
+  const receipt = tail.find((call) => call.chat_id === CLIENT && call.method === "sendMessage");
+  assert.equal(receipt.text, `Исполнитель получил заявку №${id}. Срок и предоплату он подтвердит в переписке.`);
+  assert.equal(receipt.reply_parameters.message_id, f.panel(CLIENT).message_id);
+});
+
+test("a lost response during upload restoration leaves the counter usable and avoids automatic duplicates", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const { id } = await f.store.latest(CLIENT);
+  for (const fileId of ["first", "second"]) {
+    await f.bot.message(f.input({ media_group_id: "restore", document: { file_id: fileId } }));
+  }
+  f.advance(2);
+  await f.bot.finishClipUploads({ id });
+  await f.press("next");
+  f.rejectOnce("sendMediaGroup", (call) => call.chat_id === CLIENT, new Error("fixture response lost"));
+  await f.press("back");
+  assert.match(f.panel().text, /^Доставка пакета не подтверждена\. Вложения сохранены в анкете\./);
+  assert.match(f.panel().text, /📦 Всего — 2/);
+  const { data } = await f.store.latest(CLIENT);
+  assert.equal(data.clientMaterials.sendState, "uncertain");
+  assert.equal(data.clientMaterials.dueAt, null);
+  assert.deepEqual(data.files.map(({ fileId }) => fileId), ["first", "second"]);
+
+  const start = f.calls.length;
+  f.restart();
+  f.advance(120);
+  await f.bot.deliverPendingClientMaterials();
+  await f.bot.deliverClientMaterials({ id });
+  assert.equal(f.clientMaterialJobs.length, 0);
+  assert.equal(f.calls.length, start);
+  await f.press("clear");
+  assert.match(f.panel().text, /📦 Всего — 0/);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
+});
