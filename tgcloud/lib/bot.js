@@ -10,6 +10,7 @@ import { checkedTelegramApi, incomingCallback, incomingMessage, positiveId } fro
 const NO_PREVIEW = { is_disabled: true };
 const FILES_LIMIT_WARNING = "⚠️ Файлы не прикреплены. Превышен лимит - максимум 50 файлов. "
   + "Возможно прикрепить до 40 фото и документов, до 10 видео, всего - до 50 файлов";
+const ALBUM_LIMIT_WARNING = `⚠️ Пакет не прикреплён. ${MATERIAL_LIMIT_TEXT} Остальные материалы можно отправить исполнителю позже.`;
 const CHOICE_DELAY = 100;
 const REVIEW_IMAGE_VERSION = 2;
 const PHOTO_CAPTION_LIMIT = 1024;
@@ -270,6 +271,32 @@ export function createBot({
     await discardPrompts(row.client_id, [warningId]);
   }
 
+  async function showAlbumLimitWarnings(chatId, applicationId, expectedPanelId = null) {
+    let row = await store.latest(chatId);
+    if (row?.id !== applicationId || row.data.step !== "files" || !positiveId(row.panel_id)) return;
+    if (expectedPanelId == null ? clientMaterialsPending(row.data) : row.panel_id !== expectedPanelId) return;
+    const panelId = row.panel_id;
+    const warnings = (row.data.clipUploads ?? []).filter((upload) => upload.result === "overflow");
+    for (const { id } of warnings) {
+      const upload = row.data.clipUploads.find((entry) => entry.id === id);
+      if (upload?.result !== "overflow" || upload.warningMessageId > row.panel_id) continue;
+      const { message_id: warningMessageId } = await send(chatId, ALBUM_LIMIT_WARNING);
+      const clipUploads = row.data.clipUploads.map((entry) => entry === upload ? { ...entry, warningMessageId } : entry);
+      const clearedMaterialMessageIds = [...(row.data.clearedMaterialMessageIds ?? [])];
+      if (positiveId(upload.warningMessageId)) clearedMaterialMessageIds.push(upload.warningMessageId);
+      const displayedFilesVersion = row.data.displayedFilesVersion === row.version
+        ? row.version + 1 : row.data.displayedFilesVersion;
+      const data = { ...row.data, clipUploads, clearedMaterialMessageIds, displayedFilesVersion };
+      if (!await store.save(row, data)) {
+        await discardPrompts(chatId, [warningMessageId]);
+        return;
+      }
+      await discardMaterialMessages({ ...row, data });
+      row = await store.latest(chatId);
+      if (row?.id !== applicationId || row.data.step !== "files" || row.panel_id !== panelId) return;
+    }
+  }
+
   async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null, uploadRestore = false } = {}) {
     const row = await store.latest(chatId);
     if (!row || (applicationId != null && row.id !== applicationId)) return;
@@ -358,6 +385,7 @@ export function createBot({
             await discardPrompts(chatId, [reviewImageId]);
           }
           await discardMaterialMessages(row);
+          if (step === "files" && !uploadPanel) await showAlbumLimitWarnings(chatId, row.id, row.panel_id);
           return true;
         }
       }
@@ -404,6 +432,7 @@ export function createBot({
       keyboardChanged ? previousHelper : null, replyKeyboard ? null : newHelper,
       currentReviewImageId === reviewImageId ? null : reviewImageId], previousPanel);
     await discardMaterialMessages(row);
+    if (step === "files" && !uploadPanel) await showAlbumLimitWarnings(chatId, row.id, panel.message_id);
     return true;
   }
 
@@ -521,18 +550,13 @@ export function createBot({
         upload = claimed;
       }
       let reported = Boolean(upload.reported);
-      let warningMessageId;
       let retryAt = null;
       try {
         if (upload.result !== "accepted") {
-          if (!reported) {
-            const warning = upload.result === "overflow"
-              ? `Пакет не прикреплён. ${MATERIAL_LIMIT_TEXT} Остальные материалы можно отправить исполнителю позже.`
-              : "Пакет не прикреплён. Отправьте фотографии, видео или документы.";
-            const sent = await send(row.client_id, `⚠️ ${warning}`);
-            if (upload.result === "overflow") warningMessageId = sent.message_id;
-            reported = true;
+          if (!reported && upload.result === "invalid") {
+            await send(row.client_id, "⚠️ Пакет не прикреплён. Отправьте фотографии, видео или документы.");
           }
+          reported = true;
           try {
             await api.deleteMessages({ chat_id: row.client_id, message_ids: sources });
           } catch (error) {
@@ -550,10 +574,18 @@ export function createBot({
         console.warn("Проверка вложений отложена", id, error.code);
       }
 
+      if (row.data.step === "files" && lastPendingUpload(row.data, upload.id) && (!refresh || panelSettled)) {
+        try {
+          await showAlbumLimitWarnings(row.client_id, id);
+        } catch (error) {
+          retryAt = Math.max(retryAt ?? 0, clock() + Math.max(2, error.parameters?.retry_after ?? 0) * 1000);
+          console.warn("Предупреждение о пакете ожидает повторной отправки", id, error.code);
+        }
+      }
+
       const latest = await store.latest(row.client_id);
       const current = latest?.id === id ? firstPendingUpload(latest.data) : null;
       if (current?.id !== upload.id || current.result !== upload.result) {
-        if (warningMessageId) await discardPrompts(row.client_id, [warningMessageId]);
         if (latest?.id !== id) return;
         continue;
       }
@@ -564,19 +596,14 @@ export function createBot({
       const readyAt = changed ? current.readyAt : retryAt;
       const members = readyAt === null && reported ? sources.map((source) => ({ source })) : current.members;
       const clipUploads = latest.data.clipUploads.map((entry) => entry === current
-        ? { ...current, readyAt, reported: reported || current.reported, members,
-          warningMessageId: current.warningMessageId ?? warningMessageId }
+        ? { ...current, readyAt, reported: reported || current.reported, members }
         : entry);
       const displayedFilesVersion = latest.data.displayedFilesVersion === latest.version
         ? latest.version + 1 : latest.data.displayedFilesVersion;
       const refreshClipPanel = latest.data.step === "files" && Boolean(latest.data.refreshClipPanel || current.refreshFiles)
         && (!panelSettled || changed || retryAt !== null);
       const data = { ...latest.data, displayedFilesVersion, clipUploads, refreshClipPanel };
-      const saved = await store.save(latest, data);
-      if (warningMessageId && (!saved || current.warningMessageId)) {
-        await discardPrompts(row.client_id, [warningMessageId]);
-      }
-      if (saved) await discardMaterialMessages({ ...latest, data });
+      if (await store.save(latest, data)) await discardMaterialMessages({ ...latest, data });
     }
   }
 
@@ -707,7 +734,8 @@ export function createBot({
       const obsoletePackage = !submission && draft.step !== "review" && !previousMaterials?.restoreUploads
         ? previousMaterials : null;
       if (obsoletePackage || previousMaterials?.restoreUploads) delete draft.clientMaterials;
-      const restoringUploads = row.data.step === "date" && draft.step === "files" && draft.files.length > 0;
+      const restoringUploads = row.data.step === "date" && draft.step === "files"
+        && (draft.files.length > 0 || draft.clipUploads?.some((upload) => upload.result === "overflow"));
       if (restoringUploads) {
         draft.clientMaterials = { restoreUploads: true, filesSent: 0, messageIds: [], dueAt: epoch() };
       }
@@ -1000,6 +1028,12 @@ export function createBot({
       if (!attempt.uncertain) {
         console.warn("Пакет клиента ожидает повторной отправки", id, error.code);
       }
+    }
+    if (restoring && delivery.filesSent === order.data.files.length) {
+      // Publishing warnings under the restored counter can update the draft version.
+      const latest = await store.application(id);
+      if (latest?.data.clientMaterials?.leaseUntil !== delivery.leaseUntil) return;
+      order = latest;
     }
     if (!await store.finishClientMaterials(order, next, draft)) return;
     if (unavailable) {

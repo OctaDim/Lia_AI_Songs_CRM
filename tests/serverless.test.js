@@ -2472,6 +2472,63 @@ test("an overflowing clip album is rejected atomically and all its messages are 
   assert.equal((await f.store.latest(CLIENT)).data.clipUploads[0].warningMessageId, null);
 });
 
+test("the album limit warning follows the current counter, hides in the calendar and returns below the restored counter", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  for (let index = 0; index < 9; index++) {
+    await f.bot.message(f.input({ video: { file_id: `existing-video-${index}` } }));
+  }
+  const warningText = "⚠️ Пакет не прикреплён. До 40 фото и документов, до 10 видео, всего до 50 файлов. "
+    + "Остальные материалы можно отправить исполнителю позже.";
+  const isWarning = (call) => call.method === "sendMessage" && call.text === warningText && call.chat_id === CLIENT;
+  const warningId = async () => (await f.store.latest(CLIENT)).data.clipUploads
+    .find((upload) => upload.id === "album:overflow").warningMessageId;
+  const previous = f.calls.length;
+  for (const id of [1, 2]) {
+    await f.bot.message(f.input({ media_group_id: "accepted", photo: [{ file_id: `accepted-${id}` }] }));
+  }
+  for (const id of [1, 2]) {
+    await f.bot.message(f.input({ media_group_id: "overflow", video: { file_id: `rejected-${id}` } }));
+  }
+  f.advance(2);
+  await f.bot.finishClipUploads({ id: (await f.store.latest(CLIENT)).id });
+  assert.match(f.panel().text, /📦 Всего — 11/);
+  assert.equal(f.calls.slice(previous).filter(isWarning).length, 1);
+  assert.ok((await warningId()) > f.panel().message_id);
+
+  const firstWarning = await warningId();
+  await f.bot.message(f.input({ document: { file_id: "more-material" } }));
+  const movedWarning = await warningId();
+  assert.ok(movedWarning > f.panel().message_id);
+  assert.ok(f.calls.some((call) => call.message_ids?.includes(firstWarning)));
+  assert.match(f.panel().text, /📦 Всего — 12/);
+
+  const toCalendar = f.calls.length;
+  await f.press("next");
+  assert.equal(await warningId(), null);
+  assert.equal(f.calls.slice(toCalendar).filter(isWarning).length, 0);
+  assert.ok(f.calls.slice(toCalendar).some((call) => call.message_ids?.includes(movedWarning)));
+  f.restart();
+  const toFiles = f.calls.length;
+  await f.press("back");
+  const returned = f.calls.slice(toFiles);
+  const lastFile = returned.findIndex((call) => call.method === "sendDocument" && call.document === "more-material");
+  const counter = returned.findIndex((call) => call.photo === "clip-hint-file");
+  const warning = returned.findIndex(isWarning);
+  assert.ok(lastFile >= 0 && lastFile < counter && counter < warning);
+  assert.equal(returned.filter(isWarning).length, 1);
+  assert.match(f.panel().text, /📦 Всего — 12/);
+  assert.equal((await f.store.latest(CLIENT)).data.clientMaterials, null);
+  const restoredWarning = await warningId();
+  assert.ok(restoredWarning > f.panel().message_id);
+
+  const toReview = f.calls.length;
+  await f.press("next");
+  await f.press("date:2026-12-25");
+  assert.ok(f.calls.slice(toReview).some((call) => call.message_ids?.includes(restoredWarning)));
+  assert.equal(f.calls.slice(toReview).filter(isWarning).length, 0);
+});
+
 test("review retries removal of a warning the calendar could not delete", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
