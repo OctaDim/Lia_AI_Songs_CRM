@@ -14,8 +14,8 @@ test("the three active Telegram illustrations match the specification byte for b
   const expected = [
     ["lia-songs-welcome.jpg", WELCOME_FILENAME, welcomeImageBytes(),
       "50e4ac9cc0a338a3135adfcf68c3b731dcaf4416a404b19a7ab27ae806a3fa7d"],
-    ["lia-clip-attachment-hint.jpg", CLIP_HINT_FILENAME, clipHintImageBytes(),
-      "2e6630de7d8b3f29287f07095e14307d2c714202536c023dfcadf23c58bc9a6b"],
+    ["lia-clip-attachment-hint.png", CLIP_HINT_FILENAME, clipHintImageBytes(),
+      "0eed654826caaa3cd37d7116c60dbcdc8c98e1b53c48e79ed02a0f86c1bf50b2"],
     ["lia-order-summary.jpg", SUMMARY_FILENAME, summaryImageBytes(),
       "b933c6ebbe369688720226ebcde4a0f28559bc2cfe429404f084b3b185ddf5df"],
   ];
@@ -23,7 +23,7 @@ test("the three active Telegram illustrations match the specification byte for b
     assert.equal(actualFilename, filename);
     assert.equal(createHash("sha256").update(bytes).digest("hex"), sha256, filename);
   }
-  const sourceHint = readFileSync(new URL("../assets/lia-clip-attachment-hint.jpg", import.meta.url));
+  const sourceHint = readFileSync(new URL("../assets/lia-clip-attachment-hint.png", import.meta.url));
   assert.deepEqual(Buffer.from(clipHintImageBytes()), sourceHint);
 });
 
