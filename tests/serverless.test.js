@@ -71,8 +71,15 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
       { document: { file_id: "video-document", file_name: "memory.MOV", mime_type: "application/octet-stream" } },
       { document: { file_id: "video-mime", mime_type: "video/mp4" } },
     ].entries()) {
-      await f.bot.message(f.input(file));
+      const previousPanelId = f.panel().message_id;
+      const message = f.input(file);
+      const start = f.calls.length;
+      await f.bot.message(message);
       assert.equal((await f.store.latest(CLIENT)).data.files.length, index + 1, service);
+      assert.ok(f.panel().message_id > message.message_id, `${service} places its counter below the new attachment`);
+      const deleted = f.calls.slice(start).flatMap((call) => call.message_ids ?? []);
+      assert.ok(deleted.includes(previousPanelId), `${service} removes its previous counter message`);
+      assert.ok(!deleted.includes(message.message_id), `${service} keeps the accepted attachment visible`);
     }
     assert.match(f.panel().text, /Фото и документы — 5/);
     assert.match(f.panel().text, /Видео — 3/);
@@ -81,9 +88,59 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
     assert.equal(lyrics.name, "lyrics.txt");
     assert.equal(lyrics.mimeType, "text/plain");
     assert.equal(lyrics.size, 1024);
+
+    const previousPanelId = f.panel().message_id;
+    const album = [
+      f.input({ media_group_id: "materials", document: { file_id: "album-document" } }),
+      f.input({ media_group_id: "materials", video: { file_id: "album-video" } }),
+    ];
+    const start = f.calls.length;
+    for (const message of album) {
+      await f.bot.message(message);
+      assert.equal(f.panel().message_id, previousPanelId);
+    }
+    f.advance(3);
+    await f.bot.finishClipUploads({ id: (await f.store.latest(CLIENT)).id });
+    assert.ok(f.panel().message_id > album.at(-1).message_id, `${service} places its counter below the album`);
+    assert.match(f.panel().text, /Фото и документы — 6\nВидео — 4\nВсего — 10/);
+    const albumCalls = f.calls.slice(start);
+    assert.equal(albumCalls.filter((call) => ["sendMessage", "sendPhoto"].includes(call.method)
+      && call.reply_markup?.inline_keyboard).length, 1);
+    const deleted = albumCalls.flatMap((call) => call.message_ids ?? []);
+    assert.ok(deleted.includes(previousPanelId));
+    assert.ok(album.every(({ message_id }) => !deleted.includes(message_id)));
     await f.press("next");
     assert.equal((await f.store.latest(CLIENT)).data.step, "date");
   }
+});
+
+test("replaying an accepted file can recover the counter below it without counting it twice", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  assert.equal(f.panel().text, [
+    "Прикрепите фотографии, видео или документы, например текст песни в TXT или PDF. До 40 фото и документов, до 10 видео, всего до 50 файлов.",
+    "Чтобы сохранить оригинальный формат и качество, выберите „Отправить как файл“.",
+    "Материалы можно отправить исполнителю позже в личном диалоге.",
+    "",
+    "Фото и документы — 0",
+    "Видео — 0",
+    "Всего — 0",
+  ].join("\n"));
+  const previousPanelId = f.panel().message_id;
+  const file = f.input({ document: { file_id: "lyrics", file_name: "lyrics.txt" } });
+  f.rejectOnce("sendMessage", (params) => /Всего — 1/.test(params.text), { code: 502 });
+  await assert.rejects(f.bot.message(file), (error) => error.code === 502);
+  assert.equal(f.panel().message_id, previousPanelId);
+  assert.equal((await f.store.latest(CLIENT)).data.files.length, 1);
+
+  f.restart();
+  await f.bot.message(file);
+  const panelId = f.panel().message_id;
+  assert.ok(panelId > file.message_id);
+  assert.match(f.panel().text, /Фото и документы — 1\nВидео — 0\nВсего — 1/);
+  await f.bot.message(file);
+  assert.equal(f.panel().message_id, panelId);
+  assert.equal((await f.store.latest(CLIENT)).data.files.length, 1);
 });
 
 test("material boundaries hold at 39/40/41, 9/10/11 and 49/50/51", async (t) => {

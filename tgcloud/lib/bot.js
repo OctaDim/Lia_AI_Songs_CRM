@@ -222,7 +222,7 @@ export function createBot({
     const songFiles = step === "files" && usesSongAttachments(row.data.answers.service);
     const clipHint = songFiles && Boolean(clipHintPhoto);
     const clipHintChanged = clipHint !== Boolean(row.data.clipHintPanel);
-    const songFilesChanged = songFiles
+    const filesChanged = step === "files"
       && row.data.files.length > 0 && row.data.displayedFilesVersion !== row.version;
     const reviewImageId = row.data.reviewImageId ?? null;
     const review = step === "review";
@@ -277,7 +277,7 @@ export function createBot({
       }
       const addedPhoto = currentReviewImageId != null && currentReviewImageId !== reviewImageId;
       if (!welcome && row.panel_id != null && !fresh && !keyboardChanged && !addedPhoto && !clipHintChanged
-        && hadReviewCaption === reviewCaption && startMessageId === null && !submittedTextIds.length && !songFilesChanged) {
+        && hadReviewCaption === reviewCaption && startMessageId === null && !submittedTextIds.length && !filesChanged) {
         let edited;
         try {
           const target = { chat_id: chatId, message_id: row.panel_id, reply_markup: { inline_keyboard: buttons } };
@@ -692,7 +692,6 @@ export function createBot({
         }
       } else if (draft.step === "files") {
         const item = attachment(msg);
-        const songFiles = usesSongAttachments(draft.answers.service);
         if (msg.media_group_id || (item && firstPendingUpload(draft))) {
           if (!stageUpload(draft, msg, item, clock())) return;
           if (!await store.save(row, draft)) continue;
@@ -704,7 +703,7 @@ export function createBot({
         const source = msg.message_id;
         if (source <= draft.clearedFilesAt) return;
         if (draft.files.some((file) => file.source === source)) {
-          if (songFiles && draft.displayedFilesVersion !== row.version) {
+          if (draft.displayedFilesVersion !== row.version) {
             return show(chatId, { applicationId: row.id });
           }
           return;
