@@ -1,7 +1,7 @@
 import { MATERIALS_STEP_ENABLED, OWNER_ID, PERFORMER_ID } from "./config.js";
 import {
   button, BUTTON_ACCENT, clearFiles, minskNow, move, nextError, OCCASIONS, OPTIONS, orderQuote, render,
-  REVIEW_HEADING, selectDate, summary, TEXT_FIELDS, TEXT_KEYBOARD_HINTS, usesSongAttachments, WISH_STYLES,
+  REVIEW_HEADING, selectDate, summary, TEXT_FIELDS, TEXT_KEYBOARD_HINTS, WISH_STYLES,
 } from "./form.js";
 import { attachment, exceedsMaterialLimits, MATERIAL_LIMIT_TEXT } from "./materials.js";
 import { missingSummary, sendMaterialPart } from "./material-delivery.js";
@@ -98,6 +98,8 @@ function callbackChange(draft, row, action, query, now, timestamp, materialsEnab
   } else if (action === "back") {
     move(draft, -1, now, materialsEnabled);
   } else if (action === "clear" && draft.step === "files") {
+    const originals = draft.files.filter((file) => !file.sourceRemoved).map((file) => file.source);
+    draft.clearedMaterialMessageIds = [...(draft.clearedMaterialMessageIds ?? []), ...originals];
     clearFiles(draft);
   } else if (action === "clear" && draft.step === "wishes") {
     delete draft.answers.wishes;
@@ -238,11 +240,17 @@ export function createBot({
   }
 
   async function discardMaterialMessages(row) {
-    if (row.data.step !== "date" && row.data.step !== "review") return;
-    const overflowWarnings = (row.data.clipUploads ?? []).filter((upload) => upload.result === "overflow")
-      .map((upload) => upload.warningMessageId).filter(positiveId);
-    const sources = row.data.files.filter((file) => !file.sourceRemoved).map((file) => file.source);
-    const messageIds = [...new Set([...sources, ...overflowWarnings, ...(row.data.fileLimitWarnings ?? [])])];
+    const { step, files, clipUploads, fileLimitWarnings, clearedMaterialMessageIds } = row.data;
+    const messages = [...(clearedMaterialMessageIds ?? [])];
+    if (step === "date" || step === "review") {
+      const overflowWarnings = (clipUploads ?? []).filter((upload) => upload.result === "overflow")
+        .map((upload) => upload.warningMessageId).filter(positiveId);
+      messages.push(...overflowWarnings, ...(fileLimitWarnings ?? []));
+    }
+    if (step === "review") {
+      messages.push(...files.filter((file) => !file.sourceRemoved).map((file) => file.source));
+    }
+    const messageIds = [...new Set(messages)];
     const removed = new Set();
     for (let offset = 0; offset < messageIds.length; offset += 100) {
       const batch = messageIds.slice(offset, offset + 100);
@@ -609,6 +617,7 @@ export function createBot({
       next.files = row.data.files;
       next.clipUploads = row.data.clipUploads;
       next.fileLimitWarnings = row.data.fileLimitWarnings;
+      next.clearedMaterialMessageIds = row.data.clearedMaterialMessageIds;
       next.clientMaterials = next.files.length
         ? { dueAt: epoch(), filesSent: 0, messageIds: [], notice: selection.notice }
         : null;
@@ -695,9 +704,8 @@ export function createBot({
         draft, row, action ?? "", query, minskNow(timestamp), Math.floor(timestamp / 1000), materialsEnabled,
       );
       if (error) return answer(query, error);
-      const emptyNow = row.data.files.length > 0 && draft.files.length === 0;
       const obsoletePackage = !submission && draft.step !== "review" ? row.data.clientMaterials : null;
-      if (emptyNow || obsoletePackage) delete draft.clientMaterials;
+      if (obsoletePackage) delete draft.clientMaterials;
       if (marksChoice(row.data, action ?? "")) {
         // The longer deadline recovers a selection if the process stops while marking its button.
         const selection = { action, next: draft, notice, readyAt: clock() + 30_000 };
@@ -718,11 +726,7 @@ export function createBot({
         if (draft.performerSummary) await queuePerformerSummary(row.id);
         return;
       }
-      if (emptyNow || obsoletePackage) {
-        const originals = emptyNow && usesSongAttachments(row.data.answers.service)
-          ? row.data.files.map((file) => file.source) : [];
-        await discardPrompts(chatId, [...originals, ...(obsoletePackage?.messageIds ?? [])]);
-      }
+      if (obsoletePackage) await discardPrompts(chatId, obsoletePackage.messageIds);
       return show(chatId, { fresh: row.data.step === "terms", notice, applicationId: row.id });
     }
     return answer(query, "Анкета обновляется. Нажмите ещё раз.");

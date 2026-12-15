@@ -122,10 +122,6 @@ export function hasMaterialsStep(service, materialsEnabled = MATERIALS_STEP_ENAB
   return materialsEnabled && Object.hasOwn(SERVICES, service);
 }
 
-export function usesSongAttachments(service) {
-  return service === "mp3" || service === "clip";
-}
-
 function route(draft, materialsEnabled) {
   const service = draft.answers.service;
   return [

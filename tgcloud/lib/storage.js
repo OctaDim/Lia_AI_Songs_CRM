@@ -152,12 +152,14 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
       const uploads = (row.data.clipUploads ?? []).map((upload) => ids.has(upload.warningMessageId)
         ? { ...upload, warningMessageId: null } : upload);
       const warnings = (row.data.fileLimitWarnings ?? []).filter((id) => !ids.has(id));
+      const cleared = (row.data.clearedMaterialMessageIds ?? []).filter((id) => !ids.has(id));
       await db.run(
         `UPDATE applications SET data = json_set(data, '$.files', json(:files),
-          '$.clipUploads', json(:uploads), '$.fileLimitWarnings', json(:warnings))
+          '$.clipUploads', json(:uploads), '$.fileLimitWarnings', json(:warnings),
+          '$.clearedMaterialMessageIds', json(:cleared))
          WHERE id = :id AND version = :version AND ${CURRENT_APPLICATION}`,
         { ":id": row.id, ":version": row.version, ":files": JSON.stringify(files),
-          ":uploads": JSON.stringify(uploads), ":warnings": JSON.stringify(warnings) },
+          ":uploads": JSON.stringify(uploads), ":warnings": JSON.stringify(warnings), ":cleared": JSON.stringify(cleared) },
       );
     },
 

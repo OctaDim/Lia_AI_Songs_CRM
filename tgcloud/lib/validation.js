@@ -71,6 +71,7 @@ export function validateDraft(value) {
       || !Object.values(value.answers).every((answer) => answer == null || typeof answer === "string")
       || !Array.isArray(value.files) || !value.files.every(storedFile)
       || !optional(value.fileLimitWarnings, (ids) => Array.isArray(ids) && ids.every(positiveId))
+      || !optional(value.clearedMaterialMessageIds, (ids) => Array.isArray(ids) && ids.every(positiveId))
       || (value.quote != null && (!string(value.quote.price) || !string(value.quote.deposit)))
       || (value.dateView != null && (!Array.isArray(value.dateView) || value.dateView.length !== 2
         || !value.dateView.every(positiveId) || value.dateView[1] > 12))) {
