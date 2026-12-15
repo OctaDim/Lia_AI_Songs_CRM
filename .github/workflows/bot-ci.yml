@@ -107,20 +107,34 @@ jobs:
           cd "$RUNNER_TEMP/bot-package"
           sha256sum --check --strict lia-songs-bot.tar.gz.sha256
           tar -xzf lia-songs-bot.tar.gz -C "$RUNNER_TEMP/bot-runtime"
+      - name: Check Telegram polling before starting the pilot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TELEGRAM_PERFORMER_ID: ${{ secrets.TELEGRAM_PERFORMER_ID }}
+          TELEGRAM_PILOT_CLIENT_ID: ${{ secrets.TELEGRAM_PILOT_CLIENT_ID }}
+          TELEGRAM_PILOT_USERNAME: ${{ secrets.TELEGRAM_PILOT_USERNAME }}
+        run: |
+          cd "$RUNNER_TEMP/bot-runtime"
+          node --disable-warning=ExperimentalWarning local/pilot.js --check
       - name: Run the polling bot with temporary SQLite
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
           TELEGRAM_PERFORMER_ID: ${{ secrets.TELEGRAM_PERFORMER_ID }}
+          TELEGRAM_PILOT_CLIENT_ID: ${{ secrets.TELEGRAM_PILOT_CLIENT_ID }}
+          TELEGRAM_PILOT_USERNAME: ${{ secrets.TELEGRAM_PILOT_USERNAME }}
         run: |
           : "${TELEGRAM_BOT_TOKEN:?Missing bot-test secret TELEGRAM_BOT_TOKEN}"
           : "${TELEGRAM_OWNER_ID:?Missing bot-test secret TELEGRAM_OWNER_ID}"
           : "${TELEGRAM_PERFORMER_ID:?Missing bot-test secret TELEGRAM_PERFORMER_ID}"
+          : "${TELEGRAM_PILOT_CLIENT_ID:?Missing bot-test secret TELEGRAM_PILOT_CLIENT_ID}"
+          : "${TELEGRAM_PILOT_USERNAME:?Missing bot-test secret TELEGRAM_PILOT_USERNAME}"
 
           log="$RUNNER_TEMP/bot-test.log"
           cd "$RUNNER_TEMP/bot-runtime"
           umask 077
-          if timeout --signal=TERM --kill-after=30s 355m npm start -- --db "$RUNNER_TEMP/bot-test/bot.sqlite3" \
+          if timeout --signal=TERM --kill-after=30s 355m node --disable-warning=ExperimentalWarning local/pilot.js "$RUNNER_TEMP/bot-test/bot.sqlite3" \
             2>&1 | tee "$log"; then
             echo "::error::The bot exited before the pilot ended."
             exit 1
