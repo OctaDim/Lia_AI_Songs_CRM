@@ -91,6 +91,7 @@ export function validateDraft(value) {
     && Array.isArray(entry.members) && entry.members.every((member) => positiveId(member?.source)
       && optional(member.file, (file) => storedFile(file) && file.source === member.source));
   if (!optional(value.clipUploads, (entries) => Array.isArray(entries) && entries.every(upload))
+      || !optional(value.refreshClipPanel, (refresh) => typeof refresh === "boolean")
       || !optional(value.ownerRecipientId, positiveId)
       || !optional(value.ownerSendState, sendState)
       || !optional(value.ownerMaterialGroupSize, groupSize)

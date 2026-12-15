@@ -115,6 +115,38 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
   }
 });
 
+test("one upload split across albums moves the material counter once below the entire series", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const originalPanel = f.panel().message_id;
+  const { id } = await f.store.latest(CLIENT);
+  const start = f.calls.length;
+  const files = [];
+  for (const [group, length] of [10, 10, 5].entries()) {
+    for (let index = 0; index < length; index++) {
+      const file = f.input({
+        media_group_id: `split-${group}`, document: { file_id: `file-${files.length + 1}` },
+      });
+      files.push(file);
+      await f.bot.message(file);
+    }
+    if (group < 2) f.advance(2.5);
+    await f.bot.finishClipUploads({ id });
+    assert.equal(f.panel().message_id, originalPanel);
+  }
+  f.restart();
+  f.advance(2);
+  await Promise.all([f.bot.finishPendingClipUploads(), f.bot.finishClipUploads({ id }), f.bot.finishClipUploads({ id })]);
+  const moves = f.calls.slice(start).filter((call) => call.method === "sendPhoto" && call.photo === "clip-hint-file");
+  assert.equal(moves.length, 1);
+  assert.match(moves[0].caption, /🗂 Фото и документы — 25\n🎬 Видео — 0\n📦 Всего — 25/);
+  assert.ok(f.panel().message_id > files.at(-1).message_id);
+  const deleted = f.calls.slice(start).flatMap((call) => call.message_ids ?? []);
+  assert.deepEqual(deleted, [originalPanel]);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files.map(({ source }) => source),
+    files.map(({ message_id }) => message_id));
+});
+
 test("replaying an accepted file can recover the counter below it without counting it twice", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");

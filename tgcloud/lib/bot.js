@@ -16,6 +16,8 @@ const PHOTO_CAPTION_LIMIT = 1024;
 const REVIEW_TITLE = `👉 ${REVIEW_HEADING}`;
 const REVIEW_TITLE_BOLD = { type: "bold", offset: "👉 ".length, length: REVIEW_HEADING.length };
 const ALBUM_DELAY = 2000;
+const FULL_ALBUM_DELAY = 4000;
+const UPLOAD_PANEL_LEASE = 30_000;
 const SHORT_DEADLINE = "До запрошенного Вами срока создания песни - меньше недели.";
 const ACCEPTED_TERMS = "Условия приняты. Исполнитель подтвердит, сможет ли выполнить работу к указанному сроку.";
 const REPLY_HINTS = new Set([
@@ -36,6 +38,10 @@ function firstPendingUpload(draft) {
   return draft.clipUploads?.find((upload) => upload.readyAt != null);
 }
 
+function lastPendingUpload(draft, id) {
+  return !draft.clipUploads.some((upload) => upload.id !== id && upload.readyAt != null);
+}
+
 function stageUpload(draft, msg, item, now) {
   const source = msg.message_id;
   if (source <= draft.clearedFilesAt || draft.files.some((file) => file.source === source)) return false;
@@ -46,13 +52,17 @@ function stageUpload(draft, msg, item, now) {
   const upload = uploads[index] ?? { id, members: [] };
   if (upload.members.some((member) => member.source === source)) return false;
 
+  const members = [...upload.members, { source, file: item ? { ...item, source, caption: msg.caption ?? "" } : null }];
+  const readyAt = Math.max(now + (msg.media_group_id && members.length >= 10 ? FULL_ALBUM_DELAY : ALBUM_DELAY),
+    ...uploads.filter((entry) => !entry.result && entry.readyAt != null).map((entry) => entry.readyAt));
   uploads[index < 0 ? uploads.length : index] = {
     ...upload,
-    members: [...upload.members, { source, file: item ? { ...item, source, caption: msg.caption ?? "" } : null }],
-    readyAt: now + (msg.media_group_id ? ALBUM_DELAY : 0),
+    members,
+    readyAt,
     result: upload.result === "accepted" ? null : upload.result ?? null,
   };
-  draft.clipUploads = uploads;
+  // Telegram can split one selection into several albums. Extend the quiet period for the whole series.
+  draft.clipUploads = uploads.map((entry) => !entry.result && entry.readyAt != null ? { ...entry, readyAt } : entry);
   return true;
 }
 
@@ -254,7 +264,7 @@ export function createBot({
     await discardPrompts(row.client_id, [warningId]);
   }
 
-  async function show(chatId, { fresh = false, notice, applicationId } = {}) {
+  async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null } = {}) {
     const row = await store.latest(chatId);
     if (!row || (applicationId != null && row.id !== applicationId)) return;
     if (row.data.receipt?.dueAt != null) return;
@@ -262,6 +272,11 @@ export function createBot({
     const startMessageId = row.data.startMessageId ?? null;
     const submittedTextIds = row.data.submittedTextIds ?? [];
     const step = row.data.step;
+    const pendingUpload = step === "files" ? firstPendingUpload(row.data) : null;
+    if (uploadPanel) {
+      if (pendingUpload?.id !== uploadPanel.id || pendingUpload.readyAt !== uploadPanel.readyAt
+        || pendingUpload.result !== uploadPanel.result || !lastPendingUpload(row.data, uploadPanel.id)) return;
+    } else if (pendingUpload) return;
     const clipHint = step === "files" && Boolean(clipHintPhoto);
     const clipHintChanged = clipHint !== Boolean(row.data.clipHintPanel);
     const filesChanged = step === "files"
@@ -336,7 +351,7 @@ export function createBot({
             await discardPrompts(chatId, [reviewImageId]);
           }
           await discardMaterialMessages(row);
-          return;
+          return true;
         }
       }
       if (welcome) {
@@ -374,13 +389,15 @@ export function createBot({
     if (!await store.setPanel(row, panel.message_id, replyKeyboard, helperId, {
       reviewImageId: currentReviewImageId, reviewImageVersion, clipHintPanel,
     })) {
-      return discardPrompts(chatId, [panel.message_id, newHelper, addedReviewImage]);
+      await discardPrompts(chatId, [panel.message_id, newHelper, addedReviewImage]);
+      return false;
     }
     const previousPanel = row.panel_id;
     await discardPrompts(chatId, [previousPanel, startMessageId, ...submittedTextIds,
       keyboardChanged ? previousHelper : null, replyKeyboard ? null : newHelper,
       currentReviewImageId === reviewImageId ? null : reviewImageId], previousPanel);
     await discardMaterialMessages(row);
+    return true;
   }
 
   async function restartApplication(chatId, previous, startMessageId) {
@@ -464,8 +481,8 @@ export function createBot({
     const id = input?.id;
     if (!positiveId(id)) return;
     for (let attempt = 0; attempt < 20; attempt++) {
-      const row = await store.application(id);
-      const upload = row && firstPendingUpload(row.data);
+      let row = await store.application(id);
+      let upload = row && firstPendingUpload(row.data);
       if (!upload) return;
       if (upload.readyAt > clock()) return queueClipUploads(id, upload.readyAt);
 
@@ -485,6 +502,17 @@ export function createBot({
       }
 
       if ((await store.latest(row.client_id))?.id !== id) return;
+      const refresh = row.data.step === "files" && (row.data.refreshClipPanel || upload.refreshFiles)
+        && lastPendingUpload(row.data, upload.id);
+      let panelSettled = refresh && row.data.displayedFilesVersion === row.version;
+      if (refresh && !panelSettled) {
+        // Claim the final refresh before sending a Telegram message, including when duplicate jobs arrive.
+        const claimed = { ...upload, readyAt: clock() + UPLOAD_PANEL_LEASE };
+        const data = { ...row.data, clipUploads: row.data.clipUploads.map((entry) => entry === upload ? claimed : entry) };
+        if (!await store.save(row, data)) continue;
+        row = { ...row, version: row.version + 1, data };
+        upload = claimed;
+      }
       let reported = Boolean(upload.reported);
       let warningMessageId;
       let retryAt = null;
@@ -505,7 +533,11 @@ export function createBot({
             await discardPrompts(row.client_id, sources);
           }
         }
-        if (upload.result === "accepted" || upload.refreshFiles) await show(row.client_id, { applicationId: id });
+        if (refresh && !panelSettled) {
+          panelSettled = await show(row.client_id, { applicationId: id, uploadPanel: upload });
+        } else if (row.data.step === "date" && (upload.result === "accepted" || upload.refreshFiles)) {
+          await show(row.client_id, { applicationId: id });
+        }
       } catch (error) {
         retryAt = clock() + Math.max(2, error.parameters?.retry_after ?? 0) * 1000;
         console.warn("Проверка вложений отложена", id, error.code);
@@ -519,6 +551,9 @@ export function createBot({
         continue;
       }
       const changed = current.members.length !== upload.members.length || current.readyAt !== upload.readyAt;
+      if (refresh && !panelSettled && latest.data.step === "files" && lastPendingUpload(latest.data, current.id)) {
+        retryAt ??= clock() + ALBUM_DELAY;
+      }
       const readyAt = changed ? current.readyAt : retryAt;
       const members = readyAt === null && reported ? sources.map((source) => ({ source })) : current.members;
       const clipUploads = latest.data.clipUploads.map((entry) => entry === current
@@ -527,11 +562,14 @@ export function createBot({
         : entry);
       const displayedFilesVersion = latest.data.displayedFilesVersion === latest.version
         ? latest.version + 1 : latest.data.displayedFilesVersion;
-      const saved = await store.save(latest, { ...latest.data, displayedFilesVersion, clipUploads });
+      const refreshClipPanel = latest.data.step === "files" && Boolean(latest.data.refreshClipPanel || current.refreshFiles)
+        && (!panelSettled || changed || retryAt !== null);
+      const data = { ...latest.data, displayedFilesVersion, clipUploads, refreshClipPanel };
+      const saved = await store.save(latest, data);
       if (warningMessageId && (!saved || current.warningMessageId)) {
         await discardPrompts(row.client_id, [warningMessageId]);
       }
-      if (saved) await discardMaterialMessages({ ...latest, data: { ...latest.data, clipUploads } });
+      if (saved) await discardMaterialMessages({ ...latest, data });
     }
   }
 
