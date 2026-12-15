@@ -92,7 +92,8 @@ export function validateDraft(value) {
       || !optional(value.ownerRecipientId, positiveId)
       || !optional(value.ownerSendState, sendState)
       || !optional(value.ownerMaterialGroupSize, groupSize)
-      || (value.acceptance != null && (!positiveId(value.acceptance.performerId) || !nonnegative(value.acceptance.at)))
+      || (value.acceptance != null && (!positiveId(value.acceptance.performerId) || !nonnegative(value.acceptance.at)
+        || !optional(value.acceptance.markupPending, (pending) => typeof pending === "boolean")))
       || (performer != null && (!positiveId(performer.recipientId) || !optional(performer.messageId, positiveId)
         || !optional(performer.dueAt, nonnegative) || !optional(performer.leaseUntil, nonnegative)
         || !optional(performer.filesSent, (offset) => nonnegative(offset) && offset <= value.files.length)
@@ -115,8 +116,14 @@ function markup(value) {
   if (value == null) return true;
   if (!object(value)) return false;
   if (Array.isArray(value.inline_keyboard)) {
-    return value.inline_keyboard.every((row) => Array.isArray(row) && row.length > 0 && row.every((button) =>
-      string(button?.text) && (button.url != null ? string(button.url) && button.callback_data == null : callbackData(button.callback_data))));
+    return value.inline_keyboard.every((row) => Array.isArray(row) && row.length > 0 && row.every((button) => {
+      if (!string(button?.text)) return false;
+      if (button.disabled != null) {
+        return object(button.disabled) && Object.keys(button.disabled).length === 0
+          && button.url == null && button.callback_data == null;
+      }
+      return button.url != null ? string(button.url) && button.callback_data == null : callbackData(button.callback_data);
+    }));
   }
   if (value.remove_keyboard === true) return true;
   return Array.isArray(value.keyboard) && value.keyboard.every((row) => Array.isArray(row)

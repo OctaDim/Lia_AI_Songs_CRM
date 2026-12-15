@@ -8,6 +8,8 @@ import { missingSummary, sendMaterialPart } from "./material-delivery.js";
 import { checkedTelegramApi, incomingCallback, incomingMessage, positiveId } from "./validation.js";
 
 const NO_PREVIEW = { is_disabled: true };
+const FILES_LIMIT_WARNING = "⚠️ Файлы не прикреплены. Превышен лимит - максимум 50 файлов. "
+  + "Возможно прикрепить до 40 фото и документов, до 10 видео, всего - до 50 файлов";
 const CHOICE_DELAY = 100;
 const REVIEW_IMAGE_VERSION = 2;
 const PHOTO_CAPTION_LIMIT = 1024;
@@ -63,6 +65,10 @@ function summaryHtml(text, entities) {
     offset = start + length;
   }
   return html + escape(text.slice(offset));
+}
+
+function summaryCaptionRejected(error) {
+  return error.code === 400 && /caption|parse entities/i.test(error.description ?? "");
 }
 
 function callbackChange(draft, row, action, query, now, timestamp, materialsEnabled) {
@@ -287,16 +293,11 @@ export function createBot({
     let clipHintPanel = false;
     try {
       if (showReviewImage && !reviewCaption && currentReviewImageId == null) {
-        try {
-          const image = await api.sendPhoto({
-            chat_id: chatId, photo: summaryPhoto(), caption: REVIEW_TITLE,
-            caption_entities: [REVIEW_TITLE_BOLD],
-          });
-          currentReviewImageId = image.message_id;
-        } catch (error) {
-          if (error.code == null) throw error;
-          console.warn("Не удалось показать иллюстрацию заявки", error.code);
-        }
+        const image = await api.sendPhoto({
+          chat_id: chatId, photo: summaryPhoto(), caption: REVIEW_TITLE,
+          caption_entities: [REVIEW_TITLE_BOLD], show_caption_above_media: false,
+        });
+        currentReviewImageId = image.message_id;
       }
       if (review && currentReviewImageId == null) {
         text = titlePrefix + text;
@@ -340,14 +341,16 @@ export function createBot({
         try {
           panel = await api.sendPhoto({
             chat_id: chatId, photo: clipHint ? clipHintPhoto() : summaryPhoto(), caption: text,
+            ...(reviewCaption && { show_caption_above_media: false }),
             reply_markup: { inline_keyboard: buttons }, ...(entities && { caption_entities: entities }),
           });
           if (reviewCaption) currentReviewImageId = panel.message_id;
           clipHintPanel = clipHint;
         } catch (error) {
           if (reviewCaption) {
-            if (error.code == null) throw error;
-            console.warn("Не удалось показать иллюстрацию заявки", error.code);
+            if (!summaryCaptionRejected(error)) throw error;
+            const banner = await api.sendPhoto({ chat_id: chatId, photo: summaryPhoto() });
+            currentReviewImageId = banner.message_id;
           } else if (error.code !== 400) throw error;
           panel = await send(chatId, text, buttons, entities);
         }
@@ -593,6 +596,7 @@ export function createBot({
       const notify = !staffPlacedOrder(order);
       const accepted = await store.acknowledge(id, chatId, delivery.messageId, epoch(), notify);
       if (accepted && notify) await queueReceipt(id);
+      if (accepted || order.data.acceptance?.markupPending) await queuePerformerSummary(id);
       return answer(query, accepted ? "Получение заявки подтверждено." : "Получение заявки уже подтверждено.");
     }
     const chat = /^(chat|relay):(\d+)$/.exec(query.data ?? "");
@@ -786,7 +790,7 @@ export function createBot({
         const files = [...draft.files, file];
         if (exceedsMaterialLimits(files)) {
           await discardPrompts(chatId, [source]);
-          return send(chatId, `⚠️ Файл не прикреплён. ${MATERIAL_LIMIT_TEXT}`);
+          return send(chatId, FILES_LIMIT_WARNING);
         }
         draft.files = files.sort((a, b) => a.source - b.source);
       } else {
@@ -909,7 +913,7 @@ export function createBot({
         next.dueAt = null;
       } else {
         const part = await sendMaterialPart({ api, ship: attempt.ship, makeFile: makeMaterialFile,
-          order, chatId, offset: delivery.filesSent, groupSize: delivery.groupSize });
+          order, chatId, offset: delivery.filesSent, groupSize: delivery.groupSize, preview: true });
         unavailable = part.unavailable === true;
         next = unavailable ? null : {
           ...next,
@@ -940,8 +944,11 @@ export function createBot({
   function summaryButtons(order, contact, side) {
     const rows = [[contact]];
     if (side === "client") rows.push([button("Новый заказ", "✨", `new-order:${order.id}`, BUTTON_ACCENT)]);
-    if (side === "performer" && !order.data.acceptance) {
-      rows.push([button("Подтвердить получение", "✅", `accept:${order.id}`, "success")]);
+    if (side === "performer") {
+      const acceptance = order.data.acceptance
+        ? { text: "✅ Подтверждение отправлено", disabled: {}, style: "success" }
+        : { text: "Подтвердить получение", callback_data: `accept:${order.id}` };
+      rows.push([acceptance]);
     }
     return rows;
   }
@@ -957,7 +964,12 @@ export function createBot({
     const target = { chat_id: recipient, reply_markup: { inline_keyboard: rows } };
     const html = summaryHtml(body, entities);
     if (body.length <= PHOTO_CAPTION_LIMIT) {
-      return api.sendPhoto({ ...target, photo: summaryPhoto(), caption: html, parse_mode: "HTML" });
+      try {
+        return await api.sendPhoto({ ...target, photo: summaryPhoto(), caption: html,
+          parse_mode: "HTML", show_caption_above_media: false });
+      } catch (error) {
+        if (!summaryCaptionRejected(error)) throw error;
+      }
     }
     // Rich messages retain the illustration and all answers when a photo caption would be too short.
     return api.sendRichMessage({
@@ -979,17 +991,22 @@ export function createBot({
     const attempt = deliveryAttempt(order, "performer");
     const { ship } = attempt;
     let messages = [];
+    let markupUpdated = false;
     try {
-      if (next.messageId == null) {
-        const summary = await sendFinalSummary(order, delivery.recipientId, "performer", ship);
-        next.messageId = summary.message_id;
-        messages = [summary];
-      } else if ((next.filesSent ?? 0) < order.data.files.length) {
+      if ((next.filesSent ?? 0) < order.data.files.length) {
         const part = await sendMaterialPart({ api, ship, makeFile: makeMaterialFile, order, chatId: delivery.recipientId,
           summaryId: next.messageId, offset: next.filesSent ?? 0, groupSize: next.groupSize });
         next.filesSent = (next.filesSent ?? 0) + part.count;
         next.groupSize = part.groupSize;
         messages = part.messages;
+      } else if (next.messageId == null) {
+        const summary = await sendFinalSummary(order, delivery.recipientId, "performer", ship);
+        next.messageId = summary.message_id;
+        messages = [summary];
+        markupUpdated = Boolean(order.data.acceptance?.markupPending);
+      } else if (order.data.acceptance?.markupPending) {
+        await refreshFinalContact(order, next.recipientId, next.messageId);
+        markupUpdated = true;
       }
     } catch (error) {
       if (attempt.uncertain) {
@@ -1011,9 +1028,10 @@ export function createBot({
       console.warn("Доставка исполнителю отложена", id, error.code);
       return;
     }
-    const more = (next.filesSent ?? 0) < order.data.files.length;
+    const more = (next.filesSent ?? 0) < order.data.files.length || next.messageId == null
+      || (order.data.acceptance?.markupPending && !markupUpdated);
     const saved = await store.finishPerformerSummary(order, { ...next, dueAt: more ? epoch() : null },
-      { chatId: delivery.recipientId, targetId: order.client_id, side: "owner", messages });
+      { chatId: delivery.recipientId, targetId: order.client_id, side: "owner", messages }, markupUpdated);
     if (saved && more) await queuePerformerSummary(id);
   }
 
@@ -1083,16 +1101,16 @@ export function createBot({
     const { ship } = attempt;
     let messages = [];
     try {
-      if (summaryId == null) {
-        const summary = await sendFinalSummary(order, recipient, "owner", ship);
-        summaryId = summary.message_id;
-        messages = [summary];
-      } else if (filesSent < order.data.files.length) {
+      if (filesSent < order.data.files.length) {
         const part = await sendMaterialPart({ api, ship, makeFile: makeMaterialFile, order, chatId: recipient,
           summaryId, offset: filesSent, groupSize });
         filesSent += part.count;
         groupSize = part.groupSize;
         messages = part.messages;
+      } else if (summaryId == null) {
+        const summary = await sendFinalSummary(order, recipient, "owner", ship);
+        summaryId = summary.message_id;
+        messages = [summary];
       }
     } catch (error) {
       if (attempt.uncertain) {
@@ -1109,7 +1127,7 @@ export function createBot({
       return;
     }
 
-    const more = filesSent < order.data.files.length;
+    const more = filesSent < order.data.files.length || summaryId == null;
     const saved = await store.finishDelivery(order,
       { summaryId, filesSent, groupSize, summaryImagePending: false, dueAt: more ? epoch() : null },
       { chatId: recipient, targetId: order.client_id, side: "owner", messages });

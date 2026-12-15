@@ -219,6 +219,8 @@ const documents = (count) => Array.from({ length: count }, (_, index) => ({
 }));
 
 const isMaterialPackage = (request) => request.rich_message?.html.includes("Материалы к заявке №");
+const isOrderSummary = (request, chatId, id) => request.chat_id === chatId
+  && (request.caption ?? request.text ?? request.rich_message?.html)?.includes(`Новая заявка №${id}`);
 
 test("all upload batches are packaged in attachment order immediately before the review", async (t) => {
   const f = fixture(t);
@@ -276,7 +278,7 @@ test("all upload batches are packaged in attachment order immediately before the
   for (const recipient of [OWNER, PERFORMER]) {
     const workingPackage = f.calls.find((call) => call.chat_id === recipient && isMaterialPackage(call));
     assert.deepEqual(workingPackage.rich_message, clientPackage.rich_message);
-    assert.ok(workingPackage.reply_parameters.message_id);
+    assert.equal(workingPackage.reply_parameters, undefined);
   }
 });
 
@@ -356,6 +358,46 @@ test("a permanently unavailable client package leaves the originals available at
   assert.match(f.panel().text, /Исходные файлы остались в чате/);
 });
 
+test("client review and final summary keep the shared banner when Telegram rejects a caption", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  f.rejectOnce("sendPhoto", (request) => request.chat_id === CLIENT && request.photo === "summary-file",
+    { code: 400, description: "Bad Request: caption is too long" });
+  const start = f.calls.length;
+  await f.press("date:2026-12-25");
+  const review = f.calls.slice(start);
+  const banner = review.findIndex((call) => call.method === "sendPhoto" && call.photo === "summary-file" && !call.caption);
+  const reviewText = review.findIndex((call) => call.method === "sendMessage" && call.text.includes("Обязательно проверьте"));
+  assert.ok(banner >= 0 && reviewText > banner);
+  await f.press("submit");
+  const { id } = await f.store.latest(CLIENT);
+  f.rejectOnce("sendPhoto", (request) => isOrderSummary(request, CLIENT, id),
+    { code: 400, description: "Bad Request: caption is too long" });
+  await f.drainReceipts();
+  await f.drainPerformer();
+  await f.drain();
+  const client = f.calls.find((call) => call.method === "sendRichMessage" && isOrderSummary(call, CLIENT, id));
+  assert.ok(client.rich_message.html.startsWith('<img src="tg://photo?id=summary"/>'));
+  assert.deepEqual(client.rich_message.media[0].media, { type: "photo", media: "summary-file" });
+  for (const recipient of [OWNER, PERFORMER]) {
+    const staff = f.calls.find((call) => isOrderSummary(call, recipient, id));
+    assert.equal(staff.photo, client.rich_message.media[0].media.media);
+    assert.equal(staff.show_caption_above_media, false);
+  }
+});
+
+test("a pending legacy order finishes delivery against the already posted summary", async (t) => {
+  const f = fixture(t);
+  const id = await submitWithMaterials(f, documents(1));
+  const now = Math.floor(f.timestamp());
+  const legacy = await f.store.claim(id, now);
+  await f.store.finishDelivery(legacy, { summaryId: 501, dueAt: now });
+  await f.drain();
+  const remaining = f.calls.find((call) => call.chat_id === OWNER && isMaterialPackage(call));
+  assert.equal(remaining.reply_parameters.message_id, 501);
+  assert.ok(!f.calls.some((call) => isOrderSummary(call, OWNER, id)));
+});
+
 test("one working chat receives all fifty uploaded files and can acknowledge the order", async (t) => {
   const f = fixture(t, { owner: PERFORMER, performer: PERFORMER });
   await f.begin("slideshow");
@@ -379,7 +421,8 @@ test("one working chat receives all fifty uploaded files and can acknowledge the
   const packages = f.calls.filter((call) => call.chat_id === PERFORMER && isMaterialPackage(call));
   assert.equal(packages.length, 1);
   assert.equal(packages[0].chat_id, PERFORMER);
-  assert.equal(packages[0].reply_parameters.message_id, order.data.performerSummary.messageId);
+  assert.equal(packages[0].reply_parameters, undefined);
+  assert.ok(f.calls.indexOf(packages[0]) < f.calls.findIndex((call) => isOrderSummary(call, PERFORMER, id)));
   assert.deepEqual(packages[0].rich_message.media.map(({ media }) => media.media), files.map(({ fileId }) => fileId));
   const notices = () => f.calls.filter((call) => /^Исполнитель получил заявку/.test(call.text ?? ""));
   assert.equal(notices().length, 0);
@@ -391,20 +434,22 @@ test("one working chat receives all fifty uploaded files and can acknowledge the
   assert.equal(notices()[0].reply_parameters.message_id, order.data.receipt.summaryMessageId);
 });
 
-test("each working recipient gets fifty documents in one reply to their own summary", async (t) => {
+test("each working recipient gets fifty documents before its numbered summary", async (t) => {
   const f = fixture(t);
   const files = documents(50);
   const id = await submitWithMaterials(f, files);
   await f.drain();
   await f.drainPerformer();
   const order = await f.store.application(id);
-  const replies = f.calls.filter((call) => call.reply_parameters && isMaterialPackage(call));
-  assert.equal(replies.length, 2);
+  const packages = f.calls.filter((call) => call.chat_id !== CLIENT && isMaterialPackage(call));
+  assert.equal(packages.length, 2);
   for (const [recipient, summaryId] of [[OWNER, order.summary_id], [PERFORMER, order.data.performerSummary.messageId]]) {
-    const packageCall = replies.find(({ chat_id }) => chat_id === recipient);
+    const packageCall = packages.find(({ chat_id }) => chat_id === recipient);
     assert.ok(packageCall);
     assert.ok(Number.isSafeInteger(summaryId));
-    assert.equal(packageCall.reply_parameters.message_id, summaryId);
+    assert.equal(packageCall.reply_parameters, undefined);
+    assert.ok(f.calls.indexOf(packageCall) < f.calls.findIndex((call) => isOrderSummary(call, recipient, id)));
+    assert.equal((await f.store.replyRoute(recipient, summaryId)).order_id, id);
     assert.match(packageCall.rich_message.html, new RegExp(`Материалы к заявке №${id}`));
     assert.deepEqual(packageCall.rich_message.media.map(({ media }) => media.type), Array(50).fill("document"));
     assert.deepEqual(packageCall.rich_message.media.map(({ media }) => media.media), files.map((file) => file.fileId));
@@ -413,7 +458,7 @@ test("each working recipient gets fifty documents in one reply to their own summ
   assert.equal(clientPackage.rich_message.media.length, 50);
 });
 
-test("a split package preserves its summary across a retry and does not resend the confirmed album", async (t) => {
+test("a split package resumes after restart and precedes the working summary", async (t) => {
   const f = fixture(t);
   const files = documents(11);
   const id = await submitWithMaterials(f, files);
@@ -421,30 +466,32 @@ test("a split package preserves its summary across a retry and does not resend t
   f.rejectOnce("sendRichMessage", ownerPackage, { code: 413, description: "Payload too large" });
   f.rejectOnce("sendDocument", (params) => params.chat_id === OWNER,
     { code: 429, parameters: { retry_after: 5 } });
-  for (let step = 0; step < 4; step++) await f.bot.deliverOrder(f.queued.shift().input);
-  assert.equal((await f.store.application(id)).files_sent, 10);
+  for (let step = 0; step < 3; step++) await f.bot.deliverOrder(f.queued.shift().input);
+  const progress = await f.store.application(id);
+  assert.equal(progress.files_sent, 10);
+  assert.equal(progress.summary_id, null);
   f.queued.length = 0;
   f.restart();
   f.advance(30);
   await f.bot.deliverPendingOrders();
   await f.drain();
   await f.drainPerformer();
-  const order = await f.store.application(id);
   const groups = f.calls.filter((call) => call.method === "sendMediaGroup" && call.chat_id === OWNER);
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].reply_parameters.message_id, order.summary_id);
+  assert.equal(groups[0].reply_parameters, undefined);
   assert.match(groups[0].media[0].caption, new RegExp(`Материалы к заявке №${id}`));
   assert.deepEqual(groups[0].media.map(({ media }) => media), files.slice(0, 10).map(({ fileId }) => fileId));
   const singles = f.calls.filter((call) => call.method === "sendDocument" && call.chat_id === OWNER);
   assert.equal(singles.length, 2);
   for (const single of singles) {
     assert.equal(single.document, files[10].fileId);
-    assert.equal(single.reply_parameters.message_id, order.summary_id);
+    assert.equal(single.reply_parameters, undefined);
     assert.match(single.caption, new RegExp(`Материалы к заявке №${id}`));
   }
+  assert.ok(f.calls.indexOf(singles.at(-1)) < f.calls.findIndex((call) => isOrderSummary(call, OWNER, id)));
   const performer = f.calls.find((call) => call.chat_id === PERFORMER && isMaterialPackage(call));
   assert.equal(performer.rich_message.media.length, 11);
-  assert.equal(performer.reply_parameters.message_id, order.data.performerSummary.messageId);
+  assert.ok(f.calls.indexOf(performer) < f.calls.findIndex((call) => isOrderSummary(call, PERFORMER, id)));
 });
 
 test("a size rejection splits fifty files into ordered legal albums for each recipient", async (t) => {
@@ -462,15 +509,15 @@ test("a size rejection splits fifty files into ordered legal albums for each rec
     const groups = f.calls.filter((call) => call.method === "sendMediaGroup" && call.chat_id === chatId);
     assert.deepEqual(groups.map(({ media }) => media.length), [10, 10, 10, 10, 10]);
     assert.deepEqual(groups.flatMap(({ media }) => media.map((item) => item.media)), files.map(({ fileId }) => fileId));
-    assert.ok(groups.every((group) => group.reply_parameters.message_id === summaryId
-      && group.media[0].caption.includes(`Материалы к заявке №${id}`)));
+    assert.ok(await f.store.replyRoute(chatId, summaryId));
+    assert.ok(groups.every((group) => group.media[0].caption.includes(`Материалы к заявке №${id}`)
+      && f.calls.indexOf(group) < f.calls.findIndex((call) => isOrderSummary(call, chatId, id))));
   }
 });
 
 test("a lost Telegram response is held for verification across restarts", async (t) => {
   const f = fixture(t);
   const id = await submitWithMaterials(f, documents(2));
-  await f.bot.deliverOrder({ id });
   f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 0 });
   await f.bot.deliverOrder({ id });
   f.restart();
@@ -487,7 +534,6 @@ test("a lost Telegram response is held for verification across restarts", async 
 test("an expired worker cannot send materials after another worker confirms them", async (t) => {
   const f = fixture(t);
   const id = await submitWithMaterials(f, [{ kind: "photo", fileId: "native-photo", source: 1 }]);
-  await f.bot.deliverOrder({ id });
   const download = f.holdNextDownload();
   const expiredWorker = f.bot.deliverOrder({ id });
   await download.started;
@@ -502,7 +548,6 @@ test("an expired worker cannot send materials after another worker confirms them
 test("a failed delivery checkpoint saves neither the file offset nor its route", async (t) => {
   const f = fixture(t);
   const id = await submitWithMaterials(f, documents(1));
-  await f.bot.deliverOrder({ id });
   f.rejectDatabaseWriteOnce((sql) => sql.includes("files_sent = :files"));
   await assert.rejects(f.bot.deliverOrder({ id }), /fixture database write failure/);
   f.restart();
@@ -512,8 +557,8 @@ test("a failed delivery checkpoint saves neither the file offset nor its route",
   const order = await f.store.application(id);
   assert.equal(order.files_sent, 0);
   assert.equal(order.data.ownerSendState, "sending");
-  assert.deepEqual(Object.keys(order.data.deliveryReplies).filter((key) => key.startsWith(`${OWNER}:`)),
-    [`${OWNER}:${order.summary_id}`]);
+  assert.equal(order.summary_id, null);
+  assert.ok(!Object.keys(order.data.deliveryReplies ?? {}).some((key) => key.startsWith(`${OWNER}:`)));
 });
 
 test("acceptance preserves client summary backoff and provides an isolated reply route", async (t) => {
@@ -563,8 +608,10 @@ test("two simultaneous clients keep independent working packages and private sum
     const clientPackage = packages.find((call) => call.chat_id === clientId);
     assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media), files(prefix).map(({ fileId }) => fileId));
     for (const [recipient, messageId] of [[OWNER, order.summary_id], [PERFORMER, order.data.performerSummary.messageId]]) {
-      const call = packages.find((entry) => entry.chat_id === recipient && entry.reply_parameters?.message_id === messageId);
+      const call = packages.find((entry) => entry.chat_id === recipient
+        && entry.rich_message.html.includes(`Материалы к заявке №${id}</p>`));
       assert.ok(call);
+      assert.equal((await f.store.replyRoute(recipient, messageId)).order_id, id);
       assert.match(call.rich_message.html, new RegExp(`Материалы к заявке №${id}`));
       assert.deepEqual(call.rich_message.media.map(({ media }) => media.media), files(prefix).map(({ fileId }) => fileId));
     }
@@ -652,8 +699,11 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal(acknowledged().length, 0);
   assert.ok(f.panel(CLIENT).reply_markup.inline_keyboard.flat().some(({ text }) => text === "✨ Новый заказ"));
   const performerPanel = f.panel(PERFORMER);
-  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "✅ Подтвердить получение");
+  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "Подтвердить получение");
   assert.ok(accept);
+  assert.equal(accept.disabled, undefined);
+  f.rejectOnce("editMessageReplyMarkup", (request) => request.chat_id === PERFORMER,
+    { code: 429, parameters: { retry_after: 2 } });
   const request = (chatId, messageId) => ({
     id: `accept-${chatId}`, from: { id: chatId }, data: accept.callback_data,
     message: { chat: { id: chatId, type: "private" }, message_id: messageId },
@@ -663,7 +713,16 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal((await f.store.application(id)).data.acceptance, undefined);
   const callback = request(PERFORMER, performerPanel.message_id);
   await Promise.all([f.bot.callback(callback), f.bot.callback(callback)]);
+  await f.bot.deliverPerformerSummary({ id });
+  assert.equal((await f.store.application(id)).data.acceptance.markupPending, true);
+  f.performerJobs.length = 0;
   f.restart();
+  f.advance(30);
+  await f.bot.deliverPendingPerformerSummaries();
+  await f.drainPerformer();
+  const status = f.panel(PERFORMER).reply_markup.inline_keyboard.at(-1)[0];
+  assert.deepEqual(status, { text: "✅ Подтверждение отправлено", disabled: {}, style: "success" });
+  assert.equal((await f.store.application(id)).data.acceptance.markupPending, false);
   await f.bot.deliverPendingReceipts();
   await f.drainReceipts();
   assert.equal(acknowledged().length, 1);
@@ -684,7 +743,7 @@ test("a performer or owner ordering as a client gets no acknowledgement notifica
     const order = await f.store.application(id);
     const accept = f.calls.filter(({ chat_id }) => chat_id === roles.performer)
       .flatMap((call) => call.reply_markup?.inline_keyboard?.flat() ?? [])
-      .find(({ text }) => text === "✅ Подтвердить получение");
+      .find(({ text }) => text === "Подтвердить получение");
     assert.ok(accept);
     await f.bot.callback({
       id: "staff-accept", from: { id: roles.performer }, data: accept.callback_data,
@@ -1011,7 +1070,7 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
   assert.equal(summaries[0].reply_markup.inline_keyboard[0][0].url, "https://t.me/client_example");
   const files = f.calls.find((m) => m.chat_id === OWNER && isMaterialPackage(m));
   assert.deepEqual(files.rich_message.media.map(({media}) => media.type), ["document", "document", "document"]);
-  assert.equal(files.reply_parameters.message_id, (await f.store.application(order.id)).summary_id);
+  assert.ok(f.calls.indexOf(files) < f.calls.findIndex((call) => isOrderSummary(call, OWNER, order.id)));
   assert.equal((await f.store.latest(CLIENT)).due_at, null);
   await f.bot.deliverPerformerSummary(f.performerJobs.shift().input);
   await f.drainReceipts();
@@ -1345,7 +1404,8 @@ test("the performer receives a separate client summary once their Telegram chat 
   const order = await f.store.latest(CLIENT);
   assert.equal(order.data.performerSummary.recipientId, PERFORMER);
   assert.equal(f.performerJobs.length, 1);
-  f.rejectOnce("sendPhoto", (params) => params.chat_id === PERFORMER, { code: 400, description: "Bad Request: chat not found" });
+  f.rejectOnce("sendRichMessage", (params) => params.chat_id === PERFORMER && isMaterialPackage(params),
+    { code: 400, description: "Bad Request: chat not found" });
   await f.bot.deliverPerformerSummary(f.performerJobs.shift().input);
   assert.equal(f.performerJobs.at(-1).options.delay, 300);
   assert.equal((await f.store.application(order.id)).data.performerSummary.waitingForStart, true);
@@ -1364,18 +1424,20 @@ test("the performer receives a separate client summary once their Telegram chat 
   const start = f.calls.length;
   const { input } = f.performerJobs.shift();
   await Promise.all([f.bot.deliverPerformerSummary(input), f.bot.deliverPerformerSummary(input)]);
-  const sent = f.calls.slice(start).filter((call) => call.chat_id === PERFORMER);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].method, "sendPhoto");
-  assert.equal(sent[0].photo, "summary-file");
-  assert.match(sent[0].caption, new RegExp(`^<b>Новая заявка №${order.id}</b>`));
-  assert.match(sent[0].caption, /Клиент — <b>Клиент \(@client_example\)<\/b>/);
-  assert.match(sent[0].caption, /История о путешествии/);
-  assert.match(sent[0].caption, /📎 Материалы — <b>1<\/b>/);
-  assert.match(sent[0].caption, /Чтобы открыть личный чат, нажмите «Чат с клиентом»/);
-  assert.equal(sent[0].reply_markup.inline_keyboard[0][0].url, "https://t.me/client_example");
-  assert.equal(sent[0].reply_markup.inline_keyboard[0][0].text, "💬 Чат с клиентом");
   await f.drainPerformer();
+  const sent = f.calls.slice(start).filter((call) => call.chat_id === PERFORMER);
+  assert.equal(sent.length, 2);
+  const [materials, summary] = sent;
+  assert.ok(isMaterialPackage(materials));
+  assert.equal(summary.method, "sendPhoto");
+  assert.equal(summary.photo, "summary-file");
+  assert.match(summary.caption, new RegExp(`^<b>Новая заявка №${order.id}</b>`));
+  assert.match(summary.caption, /Клиент — <b>Клиент \(@client_example\)<\/b>/);
+  assert.match(summary.caption, /История о путешествии/);
+  assert.match(summary.caption, /📎 Материалы — <b>1<\/b>/);
+  assert.match(summary.caption, /Чтобы открыть личный чат, нажмите «Чат с клиентом»/);
+  assert.equal(summary.reply_markup.inline_keyboard[0][0].url, "https://t.me/client_example");
+  assert.equal(summary.reply_markup.inline_keyboard[0][0].text, "💬 Чат с клиентом");
   const delivered = (await f.store.application(order.id)).data.performerSummary;
   assert.equal(delivered.dueAt, null);
   assert.equal((await f.store.replyRoute(PERFORMER, delivered.messageId)).target_id, CLIENT);
@@ -1465,8 +1527,7 @@ test("the illustrated client summary survives a retry of the performer's acknowl
   await f.drainReceipts();
   assert.deepEqual(await f.store.dueReceipts(f.timestamp()), []);
   assert.ok(!f.calls.slice(start).some((call) => call.chat_id === CLIENT && call.method === "sendMessage"));
-  const performer = f.performerJobs.shift().input;
-  await f.bot.deliverPerformerSummary(performer);
+  await f.drainPerformer();
   await f.acknowledge(id);
   f.rejectOnce("sendMessage", (p) => p.chat_id === CLIENT, { code: 502 });
   await f.bot.deliverReceipt(f.receiptJobs.shift().input);
@@ -2152,7 +2213,8 @@ test("clip upload stops at forty photos and documents", async (t) => {
   assert.equal((await f.store.latest(CLIENT)).data.files.length, 40);
   assert.equal(f.panel().photo, "clip-hint-file");
   assert.match(f.panel().text, /Всего — 40/);
-  assert.match(f.calls.at(-1).text, /Файл не прикреплён/);
+  assert.equal(f.calls.at(-1).text, "⚠️ Файлы не прикреплены. Превышен лимит - максимум 50 файлов. "
+    + "Возможно прикрепить до 40 фото и документов, до 10 видео, всего - до 50 файлов");
 });
 
 test("an overflowing clip album is rejected atomically and all its messages are removed", async (t) => {
@@ -2275,7 +2337,7 @@ test("cartoon uploads enforce the shared limits for both whole albums and indivi
   const extra = f.input({ photo: [{ file_id: "overflow-photo" }] });
   await f.bot.message(extra);
   assert.ok(f.calls.some((call) => call.method === "deleteMessages" && call.message_ids.includes(extra.message_id)));
-  assert.match(f.calls.at(-1).text, /Файл не прикреплён/);
+  assert.match(f.calls.at(-1).text, /Файлы не прикреплены/);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files.slice(-2).map((file) => file.fileId),
     ["accepted-photo", "accepted-video"]);
   assert.match(f.panel().text, /Всего — 41/);

@@ -6,6 +6,8 @@ const CURRENT_APPLICATION = `id = (SELECT max(recent.id) FROM applications AS re
   WHERE recent.client_id = applications.client_id)`;
 const RECEIPT_READY = `(json_extract(data, '$.receipt.summaryMessageId') IS NULL
   OR json_type(data, '$.acceptance') = 'object')`;
+const PERFORMER_READY = `(json_extract(data, '$.performerSummary.dueAt') <= :now
+  OR (json_extract(data, '$.performerSummary.dueAt') IS NULL AND json_extract(data, '$.acceptance.markupPending') = 1))`;
 const DELIVERY_LEASES = {
   owner: { lease: "lease_until", state: "$.ownerSendState" },
   performer: { lease: "json_extract(data, '$.performerSummary.leaseUntil')", state: "$.performerSummary.sendState" },
@@ -234,7 +236,7 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
     async duePerformerSummaries(now) {
       return db.all(
         `SELECT id FROM applications
-         WHERE json_extract(data, '$.performerSummary.dueAt') <= :now
+         WHERE ${PERFORMER_READY}
          AND COALESCE(json_extract(data, '$.performerSummary.leaseUntil'), 0) <= :now
          AND ${available(DELIVERY_LEASES.performer.state)}
          ORDER BY json_extract(data, '$.performerSummary.dueAt'), id LIMIT 3`, { ":now": now },
@@ -244,7 +246,7 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
     async claimPerformerSummary(id, now) {
       const result = await db.run(
         `UPDATE applications SET data = json_set(data, '$.performerSummary.leaseUntil', :lease)
-         WHERE id = :id AND json_extract(data, '$.performerSummary.dueAt') <= :now
+         WHERE id = :id AND ${PERFORMER_READY}
          AND COALESCE(json_extract(data, '$.performerSummary.leaseUntil'), 0) <= :now
          AND ${available(DELIVERY_LEASES.performer.state)}`,
         { ":id": id, ":now": now, ":lease": now + 120 },
@@ -255,15 +257,18 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
         { ":id": id, ":lease": now + 120 }));
     },
 
-    async finishPerformerSummary(row, delivery, reply) {
+    async finishPerformerSummary(row, delivery, reply, markupUpdated = false) {
       const result = await db.run(
-        `UPDATE applications SET data = json_set(data, '$.performerSummary', json(:delivery),
-          '$.deliveryReplies', json_patch(COALESCE(json_extract(data, '$.deliveryReplies'), '{}'), json(:routes)))
+        `UPDATE applications SET data = json_patch(
+          json_set(data, '$.performerSummary', json(:delivery),
+            '$.deliveryReplies', json_patch(COALESCE(json_extract(data, '$.deliveryReplies'), '{}'), json(:routes))),
+          json(:acceptance_patch))
          WHERE id = :id AND json_extract(data, '$.performerSummary.leaseUntil') = :lease`,
         {
           ":id": row.id, ":lease": row.data.performerSummary.leaseUntil,
           ":delivery": JSON.stringify({ ...delivery, leaseUntil: 0 }),
           ":routes": deliveryRoutes(row.id, reply),
+          ":acceptance_patch": markupUpdated ? '{"acceptance":{"markupPending":false}}' : "{}",
         },
       );
       return result.rowsAffected === 1;
@@ -280,7 +285,8 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
            AND json_extract(data, '$.performerSummary.recipientId') = :performer
            AND json_extract(data, '$.performerSummary.messageId') = :message`,
         { ":id": id, ":performer": performerId, ":message": messageId,
-          ":acceptance": JSON.stringify({ performerId, at: now }), ":notify": Number(notify), ":now": now },
+          ":acceptance": JSON.stringify({ performerId, at: now, markupPending: true }),
+          ":notify": Number(notify), ":now": now },
       );
       return result.rowsAffected === 1;
     },
