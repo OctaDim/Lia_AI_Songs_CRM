@@ -1,0 +1,13 @@
+{
+  "name": "liabot",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning local/main.js",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-vm-modules --experimental-test-isolation=none --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "@tgcloud/cli": "0.3.0"
+  }
+}

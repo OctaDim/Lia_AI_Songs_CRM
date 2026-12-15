@@ -1,0 +1,6 @@
+{
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  "schedules": {
+    "deliver-pending-orders": { "task": "deliverPendingOrders", "cron": "* * * * *" }
+  }
+}
