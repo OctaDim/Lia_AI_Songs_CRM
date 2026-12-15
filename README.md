@@ -18,7 +18,7 @@ Configure the owner and performer IDs for two distinct test recipients. Save the
 npm start -- --token-file data/test-bot.token --db data/lia-test.sqlite3
 ```
 
-The first client submits 40 non-video files and 10 videos. Send the videos as files to exercise document classification. The second client submits an order with a different answer and a different file. In each working chat, match both summaries and all material messages by order number and by the reply to that chat's summary. Check the 50 files in order, including any fallback parts sent by the bot. Each client should see their own summary and then one acknowledgement after the performer confirms that order.
+The first client submits 40 non-video files and 10 videos. Send the videos as files to exercise document classification. The second client submits an order with a different answer and a different file. In each working chat, match each package and the summary that follows it by order number. Check the 50 files in order, including any fallback parts sent by the bot. Each client should see their own summary and then one acknowledgement after the performer confirms that order.
 
 With one client and one performer, use the performer's ID for both roles in the isolated test instance. Run the first order and check a single working summary, its material package, and one client acknowledgement. The second client and the separate owner copies remain open for full acceptance.
 
