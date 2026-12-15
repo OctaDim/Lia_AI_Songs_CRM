@@ -1,5 +1,5 @@
 import { MATERIALS_STEP_ENABLED } from "./config.js";
-import { materialCounts, MATERIAL_LIMIT_TEXT } from "./materials.js";
+import { materialCounts } from "./materials.js";
 
 export const SERVICES = {
   mp3: { name: "Песня в MP3", label: "Песня в MP3", icon: "🎧", BYN: 70, RUB: 2000 },
@@ -147,7 +147,6 @@ export function move(draft, direction, now, materialsEnabled = MATERIALS_STEP_EN
   draft.step = step;
   if (direction < 0) {
     if (step === "service") draft.serviceBeforeBack = draft.answers.service;
-    if (step === "files") clearFiles(draft);
     delete draft.answers[step];
   }
   if (step === "date") {
@@ -381,11 +380,16 @@ export function render(application, now, { reviewHeading = REVIEW_HEADING } = {}
     }
   } else if (step === "files") {
     const { photosAndDocuments, videos, total } = materialCounts(draft.files);
-    text = "Прикрепите фотографии, видео или документы, например текст песни в TXT или PDF. " + MATERIAL_LIMIT_TEXT;
-    if (usesSongAttachments(answers.service)) text += " Для этого воспользуйтесь скрепкой ниже, как показано на рисунке.";
-    text += "\nЧтобы сохранить оригинальный формат и качество, выберите „Отправить как файл“.";
-    text += "\nМатериалы можно отправить исполнителю позже в личном диалоге.";
-    text += `\n\nФото и документы — ${photosAndDocuments}\nВидео — ${videos}\nВсего — ${total}`;
+    text = [
+      "📎 Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF.",
+      "",
+      "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
+      "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
+      "",
+      `🗂 Фото и документы — ${photosAndDocuments}`,
+      `🎬 Видео — ${videos}`,
+      `📦 Всего — ${total}`,
+    ].join("\n");
     if (draft.files.length) rows.push([button("Убрать материалы", "🗑", "clear")]);
   } else if (step === "date") {
     [text, rows] = calendarPage(draft, now);

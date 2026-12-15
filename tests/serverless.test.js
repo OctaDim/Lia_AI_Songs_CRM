@@ -61,6 +61,7 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
   for (const service of services) {
     const f = fixture(t);
     await f.begin(service, service === "cartoon" ? { duration: "short" } : {});
+    assert.equal(f.panel().photo, "clip-hint-file", service);
     for (const [index, file] of [
       { photo: [{ file_id: "first-photo" }] },
       { photo: [{ file_id: "second-photo" }] },
@@ -102,7 +103,7 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
     f.advance(3);
     await f.bot.finishClipUploads({ id: (await f.store.latest(CLIENT)).id });
     assert.ok(f.panel().message_id > album.at(-1).message_id, `${service} places its counter below the album`);
-    assert.match(f.panel().text, /Фото и документы — 6\nВидео — 4\nВсего — 10/);
+    assert.match(f.panel().text, /🗂 Фото и документы — 6\n🎬 Видео — 4\n📦 Всего — 10/);
     const albumCalls = f.calls.slice(start);
     assert.equal(albumCalls.filter((call) => ["sendMessage", "sendPhoto"].includes(call.method)
       && call.reply_markup?.inline_keyboard).length, 1);
@@ -117,18 +118,20 @@ test("every service accepts photos, TXT, PDF and videos as optional materials", 
 test("replaying an accepted file can recover the counter below it without counting it twice", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
+  assert.equal(f.panel().photo, "clip-hint-file");
   assert.equal(f.panel().text, [
-    "Прикрепите фотографии, видео или документы, например текст песни в TXT или PDF. До 40 фото и документов, до 10 видео, всего до 50 файлов.",
-    "Чтобы сохранить оригинальный формат и качество, выберите „Отправить как файл“.",
-    "Материалы можно отправить исполнителю позже в личном диалоге.",
+    "📎 Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF.",
     "",
-    "Фото и документы — 0",
-    "Видео — 0",
-    "Всего — 0",
+    "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
+    "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
+    "",
+    "🗂 Фото и документы — 0",
+    "🎬 Видео — 0",
+    "📦 Всего — 0",
   ].join("\n"));
   const previousPanelId = f.panel().message_id;
   const file = f.input({ document: { file_id: "lyrics", file_name: "lyrics.txt" } });
-  f.rejectOnce("sendMessage", (params) => /Всего — 1/.test(params.text), { code: 502 });
+  f.rejectOnce("sendPhoto", (params) => /Всего — 1/.test(params.caption), { code: 502 });
   await assert.rejects(f.bot.message(file), (error) => error.code === 502);
   assert.equal(f.panel().message_id, previousPanelId);
   assert.equal((await f.store.latest(CLIENT)).data.files.length, 1);
@@ -137,7 +140,7 @@ test("replaying an accepted file can recover the counter below it without counti
   await f.bot.message(file);
   const panelId = f.panel().message_id;
   assert.ok(panelId > file.message_id);
-  assert.match(f.panel().text, /Фото и документы — 1\nВидео — 0\nВсего — 1/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 1\n🎬 Видео — 0\n📦 Всего — 1/);
   await f.bot.message(file);
   assert.equal(f.panel().message_id, panelId);
   assert.equal((await f.store.latest(CLIENT)).data.files.length, 1);
@@ -217,20 +220,40 @@ const documents = (count) => Array.from({ length: count }, (_, index) => ({
 
 const isMaterialPackage = (request) => request.rich_message?.html.includes("Материалы к заявке №");
 
-test("the client package replaces the uploads below the counter and precedes the calendar and summary", async (t) => {
+test("all upload batches are packaged in attachment order immediately before the review", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const originals = [
     f.input({ document: { file_id: "client-lyrics", file_name: "lyrics.txt" } }),
     f.input({ document: { file_id: "client-video", file_name: "video.mp4" } }),
   ];
-  for (const file of originals) await f.bot.message(file);
+  await f.bot.message(originals[0]);
   const counter = f.panel().message_id;
   const start = f.calls.length;
   const next = f.callback("next");
   await Promise.all([f.bot.callback(next), f.bot.callback(next)]);
   await f.drainClientMaterials();
-  await f.press("date:2026-12-25");
+  assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
+  assert.equal(f.calls.filter(isMaterialPackage).length, 0);
+  const album = [
+    f.input({ media_group_id: "late-album", document: { file_id: "late-first" } }),
+    f.input({ media_group_id: "late-album", document: { file_id: "late-second" } }),
+  ];
+  await f.bot.message(album[1]);
+  f.advance(3);
+  await f.bot.finishClipUploads({ id: (await f.store.latest(CLIENT)).id });
+  await f.bot.callback(f.callback("date:2026-12-25"));
+  await f.bot.message(originals[1]);
+  await f.bot.message(album[0]);
+  const { id } = await f.store.latest(CLIENT);
+  f.advance(0.1);
+  await f.bot.advanceChoice({ id });
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
+  assert.equal(f.calls.filter(isMaterialPackage).length, 0);
+  f.advance(3);
+  await f.bot.finishClipUploads({ id });
+  await f.bot.advanceChoice({ id });
+  await f.drainClientMaterials();
   await f.press("submit");
   await f.drainReceipts();
   const sent = f.calls.slice(start);
@@ -239,11 +262,14 @@ test("the client package replaces the uploads below the counter and precedes the
   const [clientPackage] = packages;
   assert.equal(clientPackage.chat_id, CLIENT);
   assert.equal(clientPackage.reply_parameters, undefined);
-  assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media), ["client-lyrics", "client-video"]);
-  const deleted = sent.findIndex((call) => originals.every(({ message_id }) => call.message_ids?.includes(message_id)));
+  assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media),
+    ["client-lyrics", "client-video", "late-first", "late-second"]);
+  const deleted = sent.findIndex((call) => [...originals, ...album]
+    .every(({ message_id }) => call.message_ids?.includes(message_id)));
   const calendar = sent.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
+  const review = sent.findIndex((call) => (call.caption ?? call.text)?.includes("Обязательно проверьте заявку"));
   const summary = sent.findIndex((call) => call.caption?.includes("Новая заявка №"));
-  assert.ok(sent.indexOf(clientPackage) < deleted && deleted < calendar && calendar < summary);
+  assert.ok(calendar < sent.indexOf(clientPackage) && sent.indexOf(clientPackage) < deleted && deleted < review && review < summary);
   assert.ok(sent.slice(calendar).some((call) => call.message_ids?.includes(counter)));
   await f.drain();
   await f.drainPerformer();
@@ -267,7 +293,10 @@ test("original uploads stay in the chat until the whole client package is confir
   f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 413 });
   f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT,
     { code: 429, parameters: { retry_after: 30 } });
-  await f.bot.callback(f.callback("next"));
+  await f.press("next");
+  await f.bot.callback(f.callback("date:2026-12-25"));
+  f.advance(1);
+  await f.bot.advanceChoice({ id });
   for (let index = 0; index < 3; index++) {
     await f.bot.deliverClientMaterials(f.clientMaterialJobs.shift().input);
   }
@@ -280,29 +309,35 @@ test("original uploads stay in the chat until the whole client package is confir
   await f.drainClientMaterials();
   assert.equal(f.calls.filter((call) => call.method === "sendMediaGroup").length, 1);
   assert.ok(f.calls.some((call) => originals.every((messageId) => call.message_ids?.includes(messageId))));
-  assert.equal((await f.store.application(id)).data.step, "date");
+  assert.equal((await f.store.application(id)).data.step, "review");
 });
 
-test("returning to cleared materials removes the draft package and keeps the remaining form steps", async (t) => {
+test("returning through the calendar hides the package and keeps earlier uploads for the next review", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   await f.bot.message(f.input({ document: { file_id: "old-material" } }));
   await f.press("next");
+  await f.press("date:2026-12-25");
   const next = await f.store.latest(CLIENT);
   const [packageId] = next.data.clientMaterials.messageIds;
   const start = f.calls.length;
   await f.press("back");
   assert.equal((await f.store.latest(CLIENT)).data.clientMaterials, undefined);
-  assert.match(f.panel().text, /Всего — 0/);
   assert.ok(f.calls.slice(start).some((call) => call.message_ids?.includes(packageId)));
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
+  await f.press("back");
+  assert.match(f.panel().text, /Всего — 1/);
+  await f.bot.message(f.input({ document: { file_id: "second-material" } }));
   await f.press("next");
   assert.equal((await f.store.latest(CLIENT)).data.step, "date");
   await f.press("date:2026-12-25");
   assert.equal((await f.store.latest(CLIENT)).data.step, "review");
-  assert.equal(f.calls.filter(isMaterialPackage).length, 1);
+  const packages = f.calls.filter(isMaterialPackage);
+  assert.equal(packages.length, 2);
+  assert.deepEqual(packages[1].rich_message.media.map(({ media }) => media.media), ["old-material", "second-material"]);
 });
 
-test("a permanently unavailable client file leaves the originals and the attachment step available", async (t) => {
+test("a permanently unavailable client package leaves the originals available at review", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const file = f.input({ document: { file_id: "unavailable" } });
@@ -312,8 +347,9 @@ test("a permanently unavailable client file leaves the originals and the attachm
   f.rejectOnce("copyMessage", (request) => request.chat_id === CLIENT, { code: 400 });
   const start = f.calls.length;
   await f.press("next");
+  await f.press("date:2026-12-25");
   const draft = (await f.store.latest(CLIENT)).data;
-  assert.equal(draft.step, "files");
+  assert.equal(draft.step, "review");
   assert.equal(draft.clientMaterials, null);
   assert.deepEqual(draft.files.map(({ source }) => source), [file.message_id]);
   assert.ok(!f.calls.slice(start).some((call) => call.message_ids?.includes(file.message_id)));
@@ -958,6 +994,7 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
   f.advance(0.001);
   await f.bot.advanceChoice(job.input);
   f.restart();
+  await f.drainClientMaterials();
   assert.equal((await f.store.latest(CLIENT)).data.step, "review");
   assert.match(f.panel().text, /Срок создания песни — 29\.02\.2040\n/);
   assert.match(f.panel().text, /Цена — 4400 ₽/);
@@ -1095,7 +1132,7 @@ test("changing service clears incompatible duration and files", async (t) => {
 test("cartoon reference uploads open after wishes and when going back from the calendar", async (t) => {
   const f = fixture(t);
   await f.begin("cartoon", { duration: "short" });
-  assert.match(f.panel().text, /^Прикрепите фотографии, видео или документы/);
+  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
   await f.bot.message(f.input({ photo: [{ file_id: "reference-photo" }] }));
   await f.bot.message(f.input({ video: { file_id: "reference-video" } }));
   assert.deepEqual((await f.store.latest(CLIENT)).data.files.map((file) => file.fileId),
@@ -1104,8 +1141,9 @@ test("cartoon reference uploads open after wishes and when going back from the c
   await f.press("next");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа\?/);
   await f.press("back");
-  assert.match(f.panel().text, /^Прикрепите фотографии, видео или документы/);
-  assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
+  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files.map((file) => file.fileId),
+    ["reference-photo", "reference-video"]);
   await f.press("back");
   assert.equal((await f.store.latest(CLIENT)).data.step, "wishes");
   await f.bot.callback(f.callback("wishes:skip"));
@@ -1115,10 +1153,10 @@ test("cartoon reference uploads open after wishes and when going back from the c
   f.advance(job.options.delay);
   f.restart();
   await f.bot.advanceChoice(job.input);
-  assert.match(f.panel().text, /^Прикрепите фотографии, видео или документы/);
+  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
   await f.press("back");
   await f.bot.message(f.input({ text: "Лирическая" }));
-  assert.match(f.panel().text, /^Прикрепите фотографии, видео или документы/);
+  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
 });
 
 test("a deadline that becomes today in Minsk is rejected at submission", async (t) => {
@@ -2001,23 +2039,20 @@ test("/start reopens the welcome photo with no previous form data or controls", 
   assert.ok(f.calls.filter((m) => m.method === "deleteMessages").at(-1).message_ids.includes(latest.panel_id));
 });
 
-test("clip materials move the menu below uploads and are deleted on clear and back", async (t) => {
+test("clip materials move the menu below uploads, clear explicitly and survive navigation", async (t) => {
   const f = fixture(t);
   await f.begin("clip");
   const deleted = () => f.calls.filter((m) => m.method === "deleteMessages").flatMap((m) => m.message_ids);
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.ok(f.panel().caption.startsWith(
-    "Прикрепите фотографии, видео или документы, например текст песни в TXT или PDF. "
-    + "До 40 фото и документов, до 10 видео, всего до 50 файлов. Для этого воспользуйтесь скрепкой ниже, как показано на рисунке.",
-  ));
-  assert.match(f.panel().caption, /Фото и документы — 0\nВидео — 0/);
+  assert.match(f.panel().caption, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().caption, /🗂 Фото и документы — 0\n🎬 Видео — 0/);
 
   const oldMenu = f.panel().message_id;
   const photo = f.input({ photo: [{ file_id: "clip-photo" }] });
   await f.bot.message(photo);
   assert.ok(f.panel().message_id > photo.message_id);
   assert.ok(deleted().includes(oldMenu));
-  assert.match(f.panel().text, /Фото и документы — 1\nВидео — 0/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 1\n🎬 Видео — 0/);
 
   const photoMenu = f.panel().message_id;
   const video = f.input({ video: { file_id: "clip-video" } });
@@ -2029,7 +2064,7 @@ test("clip materials move the menu below uploads and are deleted on clear and ba
   assert.ok(f.panel().message_id > video.message_id);
   assert.ok(deleted().includes(photoMenu));
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.match(f.panel().text, /Фото и документы — 1\nВидео — 1/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 1\n🎬 Видео — 1/);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files.map((file) => file.source),
     [photo.message_id, video.message_id]);
 
@@ -2038,7 +2073,7 @@ test("clip materials move the menu below uploads and are deleted on clear and ba
   assert.ok(deleted().includes(video.message_id));
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.match(f.panel().text, /Фото и документы — 0\nВидео — 0/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 0\n🎬 Видео — 0/);
 
   const secondPhoto = f.input({ photo: [{ file_id: "second-photo" }] });
   const secondVideo = f.input({ document: { mime_type: "video/mp4", file_id: "second-video" } });
@@ -2048,11 +2083,11 @@ test("clip materials move the menu below uploads and are deleted on clear and ba
   await f.press("back");
   const { data } = await f.store.latest(CLIENT);
   assert.equal(data.step, "wishes");
-  assert.deepEqual(data.files, []);
-  assert.equal(f.panel().photo, undefined);
+  assert.deepEqual(data.files.map(({ source }) => source), [secondPhoto.message_id, secondVideo.message_id]);
+  assert.equal((await f.store.latest(CLIENT)).data.clipHintPanel, 0);
   assert.ok(deleted().includes(hintMenu));
-  assert.ok(deleted().includes(secondPhoto.message_id));
-  assert.ok(deleted().includes(secondVideo.message_id));
+  assert.ok(!deleted().includes(secondPhoto.message_id));
+  assert.ok(!deleted().includes(secondVideo.message_id));
 });
 
 test("disabled uploads are skipped for every service and existing attachments are kept", async (t) => {
@@ -2085,7 +2120,7 @@ test("an MP3 order opens optional file uploads before the calendar", async (t) =
   await f.begin("mp3");
   assert.equal((await f.store.latest(CLIENT)).data.step, "files");
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.match(f.panel().text, /^Прикрепите фотографии, видео или документы/);
+  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
   await f.press("next");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
   await f.press("back");
@@ -2102,7 +2137,7 @@ test("an MP3 order opens optional file uploads before the calendar", async (t) =
   const draft = await f.store.latest(CLIENT);
   await f.bot.finishClipUploads({ id: draft.id });
   assert.equal((await f.store.latest(CLIENT)).data.files.length, 40);
-  assert.match(f.panel().text, /Фото и документы — 40\nВидео — 0/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 40\n🎬 Видео — 0/);
   assert.ok(f.calls.some((call) => call.method === "sendMessage" && /Пакет не прикреплён.*До 40 фото и документов/.test(call.text)));
   assert.ok(f.calls.some((call) => call.method === "deleteMessages"
     && album.every((part) => call.message_ids.includes(part.message_id))));
@@ -2159,7 +2194,7 @@ test("an overflowing clip album is rejected atomically and all its messages are 
   await f.bot.finishClipUploads(f.clipUploadJobs.shift().input);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, before.data.files);
   assert.equal(warnings().length, 1);
-  assert.match(f.panel().text, /Фото и документы — 40\nВидео — 0/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 40\n🎬 Видео — 0/);
   const deleted = f.calls.filter((m) => m.method === "deleteMessages").flatMap((m) => m.message_ids);
   for (const msg of [photo, video, document]) assert.ok(deleted.includes(msg.message_id));
   assert.ok(before.data.files.every((file) => !deleted.includes(file.source)));
@@ -2189,7 +2224,7 @@ test("clip albums use their full size and are processed in arrival order", async
     [...first.map((part) => part.message_id), single.message_id]);
   assert.ok(f.calls.some((m) => m.method === "sendMessage" && !m.reply_markup
     && /Пакет не прикреплён/.test(m.text)));
-  assert.match(f.panel().text, /Фото и документы — 39\nВидео — 2/);
+  assert.match(f.panel().text, /🗂 Фото и документы — 39\n🎬 Видео — 2/);
   const deleted = f.calls.filter((m) => m.method === "deleteMessages").flatMap((m) => m.message_ids);
   for (const part of second) assert.ok(deleted.includes(part.message_id));
   for (const part of first) assert.ok(!deleted.includes(part.message_id));
@@ -2198,7 +2233,7 @@ test("clip albums use their full size and are processed in arrival order", async
 test("cartoon uploads enforce the shared limits for both whole albums and individual files", async (t) => {
   const f = fixture(t);
   await f.begin("cartoon", { duration: "short" });
-  assert.match(f.panel().text, /всего до 50 файлов/);
+  assert.match(f.panel().text, /всего максимум 50 файлов/);
   for (let n = 1; n <= 39; n++) {
     await f.bot.message(f.input({ photo: [{ file_id: `existing-${n}` }] }));
   }
@@ -2257,10 +2292,10 @@ test("back clears the destination step while keeping the other answers", async (
   await f.press("back");
   ({ data } = await f.store.latest(CLIENT));
   assert.equal(data.step, "files");
-  assert.deepEqual(data.files, []);
+  assert.deepEqual(data.files.map(({ source }) => source), [photo.message_id]);
   assert.ok(f.calls.some((m) => m.method === "deleteMessages" && m.message_ids.includes(photo.message_id)));
   await f.bot.message(photo);
-  assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files.map(({ source }) => source), [photo.message_id]);
 
   await f.press("back");
   ({ data } = await f.store.latest(CLIENT));
@@ -2370,7 +2405,7 @@ test("a valid text answer progresses exactly once on each screen with both keybo
     assert.equal(f.calls.length, calls);
     assert.equal((await f.store.latest(CLIENT)).data.step, next);
   }
-  assert.match(f.panel().text, /Прикрепите фотографии, видео или документы/);
+  assert.match(f.panel().text, /Нажмите на скрепку внизу/);
 });
 
 test("replaying a saved text answer recovers the next screen after a send failure", async (t) => {

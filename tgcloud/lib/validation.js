@@ -99,6 +99,7 @@ export function validateDraft(value) {
       || (materials != null && (!object(materials) || !nonnegative(materials.filesSent)
         || materials.filesSent > value.files.length || !Array.isArray(materials.messageIds)
         || !materials.messageIds.every(positiveId) || !optional(materials.dueAt, nonnegative)
+        || !optional(materials.notice, string)
         || !optional(materials.leaseUntil, nonnegative) || !optional(materials.groupSize, groupSize)
         || !optional(materials.sendState, sendState)))
       || (receipt != null && (!object(receipt)

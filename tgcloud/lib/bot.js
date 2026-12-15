@@ -80,7 +80,6 @@ function callbackChange(draft, row, action, query, now, timestamp, materialsEnab
   } else if (action === "next" && draft.step !== "review") {
     advance = true;
   } else if (action === "back") {
-    if (draft.step === "files" && usesSongAttachments(draft.answers.service)) clearFiles(draft);
     move(draft, -1, now, materialsEnabled);
   } else if (action === "clear" && draft.step === "files") {
     clearFiles(draft);
@@ -229,8 +228,7 @@ export function createBot({
     const startMessageId = row.data.startMessageId ?? null;
     const submittedTextIds = row.data.submittedTextIds ?? [];
     const step = row.data.step;
-    const songFiles = step === "files" && usesSongAttachments(row.data.answers.service);
-    const clipHint = songFiles && Boolean(clipHintPhoto);
+    const clipHint = step === "files" && Boolean(clipHintPhoto);
     const clipHintChanged = clipHint !== Boolean(row.data.clipHintPanel);
     const filesChanged = step === "files"
       && row.data.files.length > 0 && row.data.displayedFilesVersion !== row.version;
@@ -523,9 +521,22 @@ export function createBot({
     if (!selection) return;
     const remaining = selection.readyAt - clock();
     if (remaining > 0) return queueChoice(id, Math.ceil(remaining / 1000));
-    if (await store.save(row, selection.next)) {
-      await show(row.client_id, { notice: selection.notice, applicationId: row.id });
+    const next = selection.next;
+    if (next.step === "review") {
+      const upload = firstPendingUpload(row.data);
+      if (upload) return queueChoice(id, Math.max(1, Math.ceil((upload.readyAt - clock()) / 1000)));
+      next.files = row.data.files;
+      next.clipUploads = row.data.clipUploads;
+      next.clientMaterials = next.files.length
+        ? { dueAt: epoch(), filesSent: 0, messageIds: [], notice: selection.notice }
+        : null;
     }
+    if (!await store.save(row, next)) return;
+    if (next.step === "review") {
+      await discardPrompts(row.client_id, row.data.clientMaterials?.messageIds ?? []);
+      if (next.clientMaterials) return queueClientMaterials(id);
+    }
+    await show(row.client_id, { notice: selection.notice, applicationId: row.id });
   }
 
   async function stale(query, row) {
@@ -578,11 +589,11 @@ export function createBot({
     const [token, action] = (query.data ?? "").split("|");
     for (let attempt = 0; attempt < 8; attempt++) {
       const row = await store.latest(chatId);
+      if (row && clientMaterialsPending(row.data)) return answer(query, "Собираю пакет материалов. Подождите немного.");
       if (!row || token !== `${row.id}:${row.data.page}` || query.message.message_id !== row.panel_id) {
         return stale(query, row);
       }
       if (action === "noop") return answer(query);
-      if (clientMaterialsPending(row.data)) return answer(query, "Собираю пакет материалов. Подождите немного.");
       if (action === "home" || (action === "new" && row.data.step === "sent")) {
         await answer(query);
         await store.takeSelectedReply(chatId);
@@ -594,16 +605,6 @@ export function createBot({
         await answer(query);
         return show(chatId, { applicationId: row.id });
       }
-      if (row.data.step === "files" && action === "next" && row.data.files.length) {
-        if (clientMaterialsUncertain(row.data)) {
-          return answer(query, "Доставка пакета не подтверждена. Исходные файлы остались в чате.");
-        }
-        const clientMaterials = { dueAt: epoch(), filesSent: 0, messageIds: [] };
-        if (!await store.save(row, { ...row.data, clientMaterials })) continue;
-        await answer(query, "Собираю пакет материалов.");
-        await queueClientMaterials(row.id);
-        return;
-      }
       const draft = { ...row.data, answers: { ...row.data.answers } };
       const timestamp = clock();
       const { error, notice, submission } = callbackChange(
@@ -611,7 +612,8 @@ export function createBot({
       );
       if (error) return answer(query, error);
       const emptyNow = row.data.files.length > 0 && draft.files.length === 0;
-      if (emptyNow) delete draft.clientMaterials;
+      const obsoletePackage = !submission && draft.step !== "review" ? row.data.clientMaterials : null;
+      if (emptyNow || obsoletePackage) delete draft.clientMaterials;
       if (marksChoice(row.data, action ?? "")) {
         // The longer deadline recovers a selection if the process stops while marking its button.
         const selection = { action, next: draft, notice, readyAt: clock() + 30_000 };
@@ -632,9 +634,10 @@ export function createBot({
         if (draft.performerSummary) await queuePerformerSummary(row.id);
         return;
       }
-      if (emptyNow) {
-        const originals = usesSongAttachments(row.data.answers.service) ? row.data.files.map((file) => file.source) : [];
-        await discardPrompts(chatId, [...originals, ...(row.data.clientMaterials?.messageIds ?? [])]);
+      if (emptyNow || obsoletePackage) {
+        const originals = emptyNow && usesSongAttachments(row.data.answers.service)
+          ? row.data.files.map((file) => file.source) : [];
+        await discardPrompts(chatId, [...originals, ...(obsoletePackage?.messageIds ?? [])]);
       }
       return show(chatId, { fresh: row.data.step === "terms", notice, applicationId: row.id });
     }
@@ -691,13 +694,15 @@ export function createBot({
         return show(chatId);
       }
       const draft = row.data;
-      if (clientMaterialsPending(draft) || (draft.step === "files" && clientMaterialsUncertain(draft))) return;
+      if (clientMaterialsPending(draft)) return;
+      const item = draft.step === "files" || draft.step === "date" ? attachment(msg) : null;
+      const calendarUpload = draft.step === "date" && (item || msg.media_group_id);
       if (draft.step !== "files" && msg.media_group_id) {
         const rejected = draft.clipUploads?.some((upload) => upload.id === `album:${msg.media_group_id}`
           && (upload.result === "overflow" || upload.result === "invalid"));
         if (rejected) return discardPrompts(chatId, [msg.message_id]);
       }
-      if (draft.pending) return;
+      if (draft.pending && !calendarUpload) return;
       if (text && msg.message_id <= draft.lastTextId) {
         if (msg.message_id === draft.lastTextId && draft.displayedTextId !== draft.lastTextId) {
           return show(chatId, { fresh: true, applicationId: row.id });
@@ -727,8 +732,7 @@ export function createBot({
             draft.submittedTextIds = [...(draft.submittedTextIds ?? []), msg.message_id];
           }
         }
-      } else if (draft.step === "files") {
-        const item = attachment(msg);
+      } else if (draft.step === "files" || calendarUpload) {
         if (msg.media_group_id || (item && firstPendingUpload(draft))) {
           if (!stageUpload(draft, msg, item, clock())) return;
           if (!await store.save(row, draft)) continue;
@@ -740,7 +744,7 @@ export function createBot({
         const source = msg.message_id;
         if (source <= draft.clearedFilesAt) return;
         if (draft.files.some((file) => file.source === source)) {
-          if (draft.displayedFilesVersion !== row.version) {
+          if (draft.step === "files" && draft.displayedFilesVersion !== row.version) {
             return show(chatId, { applicationId: row.id });
           }
           return;
@@ -756,6 +760,7 @@ export function createBot({
         return show(chatId, { notice: "На этом шаге используйте кнопки под вопросом." });
       }
       if (!await store.save(row, draft)) continue;
+      if (calendarUpload) return;
       return show(chatId, { fresh: acceptsText, applicationId: row.id });
     }
     return send(chatId, "Анкета обновляется. Если ответ не появился, отправьте его повторно.");
@@ -840,17 +845,25 @@ export function createBot({
     if (!order) return;
     const chatId = order.client_id;
     const delivery = order.data.clientMaterials;
+    if (order.data.step !== "review") {
+      // Older drafts could queue a package while leaving the materials step.
+      const calendar = { ...order.data, answers: { ...order.data.answers } };
+      if (calendar.step === "files") {
+        move(calendar, 1, minskNow(clock()), materialsEnabled);
+        calendar.page += 1;
+      }
+      if (await store.finishClientMaterials(order, null, calendar)) {
+        await discardPrompts(chatId, delivery.messageIds);
+        await show(chatId, { applicationId: id });
+      }
+      return;
+    }
     const attempt = deliveryAttempt(order, "materials");
     let next = { ...delivery, dueAt: epoch(), sendState: null };
-    let calendar = null;
     let unavailable = false;
     let delay = 0;
     try {
-      if (order.data.step === "date") {
-        const lastPart = Math.max(...delivery.messageIds);
-        await show(chatId, { fresh: (order.panel_id ?? 0) < lastPart, applicationId: id });
-        next.dueAt = null;
-      } else if (delivery.filesSent === order.data.files.length) {
+      if (delivery.filesSent === order.data.files.length) {
         const sources = [...new Set(order.data.files.map((file) => file.source))];
         try {
           await api.deleteMessages({ chat_id: chatId, message_ids: sources });
@@ -858,8 +871,9 @@ export function createBot({
           if (error.code !== 400) throw error;
           await discardPrompts(chatId, sources);
         }
-        calendar = { ...order.data, answers: { ...order.data.answers }, page: order.data.page + 1 };
-        move(calendar, 1, minskNow(clock()), materialsEnabled);
+        const lastPart = Math.max(...delivery.messageIds);
+        await show(chatId, { fresh: (order.panel_id ?? 0) < lastPart, notice: delivery.notice, applicationId: id });
+        next.dueAt = null;
       } else {
         const part = await sendMaterialPart({ api, ship: attempt.ship, makeFile: makeMaterialFile,
           order, chatId, offset: delivery.filesSent, groupSize: delivery.groupSize });
@@ -875,16 +889,17 @@ export function createBot({
       delay = Math.max(error.parameters?.retry_after ?? 0, 5);
       next = { ...delivery, dueAt: attempt.uncertain ? null : epoch() + delay,
         sendState: attempt.uncertain ? "uncertain" : null };
-      if (attempt.uncertain) {
-        await send(chatId, "Доставка пакета не подтверждена. Исходные файлы остались в чате.").catch(() => {});
-      } else {
+      if (!attempt.uncertain) {
         console.warn("Пакет клиента ожидает повторной отправки", id, error.code);
       }
     }
-    if (!await store.finishClientMaterials(order, next, calendar)) return;
+    if (!await store.finishClientMaterials(order, next)) return;
     if (unavailable) {
       await discardPrompts(chatId, delivery.messageIds);
       return show(chatId, { applicationId: id, notice: "Не удалось собрать пакет материалов. Исходные файлы остались в чате." });
+    }
+    if (attempt.uncertain) {
+      return show(chatId, { applicationId: id, notice: "Доставка пакета не подтверждена. Исходные файлы остались в чате." });
     }
     if (next.dueAt != null) await queueClientMaterials(id, delay);
   }
