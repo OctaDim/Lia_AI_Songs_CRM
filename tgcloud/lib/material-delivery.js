@@ -105,12 +105,25 @@ export async function sendMaterialPart({ api, ship, makeFile, order, chatId, sum
     message = await ship(() => api[FILE_METHODS[type]]({ ...target, [type]: value, caption: label }));
   } catch (error) {
     if (!formatRejected(error)) throw error;
-    try {
-      message = await ship(() => api.copyMessage({
-        ...target, from_chat_id: order.client_id, message_id: file.source, caption: label,
-      }));
-    } catch (copyError) {
-      if (!formatRejected(copyError)) throw copyError;
+    if (type !== file.kind) {
+      try {
+        message = await ship(() => api[FILE_METHODS[file.kind]]({
+          ...target, [file.kind]: file.fileId, caption: label,
+        }));
+      } catch (nativeError) {
+        if (!formatRejected(nativeError)) throw nativeError;
+      }
+    }
+    if (!message && !file.sourceRemoved) {
+      try {
+        message = await ship(() => api.copyMessage({
+          ...target, from_chat_id: order.client_id, message_id: file.source, caption: label,
+        }));
+      } catch (copyError) {
+        if (!formatRejected(copyError)) throw copyError;
+      }
+    }
+    if (!message) {
       if (preview) return { unavailable: true };
       message = await ship(() => api.sendMessage({
         ...target, text: `${caption}. Не удалось доставить файл №${offset + 1}. Попросите клиента отправить его повторно.`,

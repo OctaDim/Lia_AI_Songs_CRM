@@ -147,6 +147,20 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
       return result.rowsAffected === 1;
     },
 
+    async markMaterialMessagesRemoved(row, ids) {
+      const files = row.data.files.map((file) => ids.has(file.source) ? { ...file, sourceRemoved: true } : file);
+      const uploads = (row.data.clipUploads ?? []).map((upload) => ids.has(upload.warningMessageId)
+        ? { ...upload, warningMessageId: null } : upload);
+      const warnings = (row.data.fileLimitWarnings ?? []).filter((id) => !ids.has(id));
+      await db.run(
+        `UPDATE applications SET data = json_set(data, '$.files', json(:files),
+          '$.clipUploads', json(:uploads), '$.fileLimitWarnings', json(:warnings))
+         WHERE id = :id AND version = :version AND ${CURRENT_APPLICATION}`,
+        { ":id": row.id, ":version": row.version, ":files": JSON.stringify(files),
+          ":uploads": JSON.stringify(uploads), ":warnings": JSON.stringify(warnings) },
+      );
+    },
+
     async due(now) {
       return db.all(
         `SELECT id FROM applications WHERE due_at <= :now AND lease_until <= :now

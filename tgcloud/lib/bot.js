@@ -182,19 +182,19 @@ export function createBot({
 
   async function discardPrompts(chatId, ids, oldPanel) {
     const messageIds = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
-    if (!messageIds.length) return;
+    if (!messageIds.length) return true;
     const remove = (batch) => api.deleteMessages({ chat_id: chatId, message_ids: batch });
     let failure;
     try {
       await remove(messageIds);
-      return;
+      return true;
     } catch (error) {
       failure = error;
     }
     if (failure.code === 0 || failure.code >= 500) {
       try {
         await remove(messageIds);
-        return;
+        return true;
       } catch (error) {
         failure = error;
       }
@@ -208,15 +208,15 @@ export function createBot({
         } catch (error) {
           if (error.code === 429) {
             console.warn("Не удалось удалить сообщения предыдущего шага", error.code);
-            return;
+            return false;
           }
           failedIds.push(id);
         }
       }
     }
-    if (!failedIds.length) return;
+    if (!failedIds.length) return true;
     console.warn("Не удалось удалить сообщения предыдущего шага", failure.code);
-    if (failure.code === 429 || !failedIds.includes(oldPanel)) return;
+    if (failure.code === 429 || !failedIds.includes(oldPanel)) return false;
     try {
       await api.editMessageReplyMarkup({
         chat_id: chatId, message_id: oldPanel, reply_markup: { inline_keyboard: [] },
@@ -224,27 +224,34 @@ export function createBot({
     } catch (error) {
       if (error.code !== 400) console.warn("Не удалось убрать кнопки предыдущего шага", error.code);
     }
+    return false;
   }
 
-  async function discardOverflowWarnings(row) {
-    if (row.data.step !== "date") return;
-    const ids = new Set(row.data.clipUploads?.filter((upload) => upload.result === "overflow")
-      .map((upload) => upload.warningMessageId).filter(positiveId));
-    if (ids.size === 0) return;
-    const messageIds = [...ids];
+  async function discardMaterialMessages(row) {
+    if (row.data.step !== "date" && row.data.step !== "review") return;
+    const overflowWarnings = (row.data.clipUploads ?? []).filter((upload) => upload.result === "overflow")
+      .map((upload) => upload.warningMessageId).filter(positiveId);
+    const sources = row.data.files.filter((file) => !file.sourceRemoved).map((file) => file.source);
+    const messageIds = [...new Set([...sources, ...overflowWarnings, ...(row.data.fileLimitWarnings ?? [])])];
+    const removed = new Set();
     for (let offset = 0; offset < messageIds.length; offset += 100) {
-      try {
-        await api.deleteMessages({ chat_id: row.client_id, message_ids: messageIds.slice(offset, offset + 100) });
-      } catch (error) {
-        console.warn("Не удалось убрать предупреждение о лимите материалов", error.code);
-        return;
-      }
+      const batch = messageIds.slice(offset, offset + 100);
+      if (await discardPrompts(row.client_id, batch)) batch.forEach((id) => removed.add(id));
     }
+    if (!removed.size) return;
     const latest = await store.latest(row.client_id);
-    if (latest?.id !== row.id) return;
-    const clipUploads = latest.data.clipUploads.map((upload) => ids.has(upload.warningMessageId)
-      ? { ...upload, warningMessageId: null } : upload);
-    await store.save(latest, { ...latest.data, clipUploads });
+    if (latest?.id === row.id) await store.markMaterialMessagesRemoved(latest, removed);
+  }
+
+  async function warnAboutFileLimit(row) {
+    const { message_id: warningId } = await send(row.client_id, FILES_LIMIT_WARNING);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const latest = await store.latest(row.client_id);
+      if (latest?.id !== row.id || latest.client != null) break;
+      const data = { ...latest.data, fileLimitWarnings: [...(latest.data.fileLimitWarnings ?? []), warningId] };
+      if (await store.save(latest, data)) return discardMaterialMessages({ ...latest, data });
+    }
+    await discardPrompts(row.client_id, [warningId]);
   }
 
   async function show(chatId, { fresh = false, notice, applicationId } = {}) {
@@ -328,7 +335,7 @@ export function createBot({
             && await store.setPanel(row, row.panel_id, replyKeyboard, previousHelper, { clipHintPanel: clipHint })) {
             await discardPrompts(chatId, [reviewImageId]);
           }
-          await discardOverflowWarnings(row);
+          await discardMaterialMessages(row);
           return;
         }
       }
@@ -373,7 +380,7 @@ export function createBot({
     await discardPrompts(chatId, [previousPanel, startMessageId, ...submittedTextIds,
       keyboardChanged ? previousHelper : null, replyKeyboard ? null : newHelper,
       currentReviewImageId === reviewImageId ? null : reviewImageId], previousPanel);
-    await discardOverflowWarnings(row);
+    await discardMaterialMessages(row);
   }
 
   async function restartApplication(chatId, previous, startMessageId) {
@@ -524,7 +531,7 @@ export function createBot({
       if (warningMessageId && (!saved || current.warningMessageId)) {
         await discardPrompts(row.client_id, [warningMessageId]);
       }
-      if (saved) await discardOverflowWarnings({ ...latest, data: { ...latest.data, clipUploads } });
+      if (saved) await discardMaterialMessages({ ...latest, data: { ...latest.data, clipUploads } });
     }
   }
 
@@ -563,6 +570,7 @@ export function createBot({
       if (upload) return queueChoice(id, Math.max(1, Math.ceil((upload.readyAt - clock()) / 1000)));
       next.files = row.data.files;
       next.clipUploads = row.data.clipUploads;
+      next.fileLimitWarnings = row.data.fileLimitWarnings;
       next.clientMaterials = next.files.length
         ? { dueAt: epoch(), filesSent: 0, messageIds: [], notice: selection.notice }
         : null;
@@ -570,6 +578,7 @@ export function createBot({
     if (!await store.save(row, next)) return;
     if (next.step === "review") {
       await discardPrompts(row.client_id, row.data.clientMaterials?.messageIds ?? []);
+      await discardMaterialMessages({ ...row, data: next });
       if (next.clientMaterials) return queueClientMaterials(id);
     }
     await show(row.client_id, { notice: selection.notice, applicationId: row.id });
@@ -790,14 +799,14 @@ export function createBot({
         const files = [...draft.files, file];
         if (exceedsMaterialLimits(files)) {
           await discardPrompts(chatId, [source]);
-          return send(chatId, FILES_LIMIT_WARNING);
+          return warnAboutFileLimit(row);
         }
         draft.files = files.sort((a, b) => a.source - b.source);
       } else {
         return show(chatId, { notice: "На этом шаге используйте кнопки под вопросом." });
       }
       if (!await store.save(row, draft)) continue;
-      if (calendarUpload) return;
+      if (calendarUpload) return discardMaterialMessages({ ...row, data: draft });
       return show(chatId, { fresh: acceptsText, applicationId: row.id });
     }
     return send(chatId, "Анкета обновляется. Если ответ не появился, отправьте его повторно.");
@@ -901,13 +910,6 @@ export function createBot({
     let delay = 0;
     try {
       if (delivery.filesSent === order.data.files.length) {
-        const sources = [...new Set(order.data.files.map((file) => file.source))];
-        try {
-          await api.deleteMessages({ chat_id: chatId, message_ids: sources });
-        } catch (error) {
-          if (error.code !== 400) throw error;
-          await discardPrompts(chatId, sources);
-        }
         const lastPart = Math.max(...delivery.messageIds);
         await show(chatId, { fresh: (order.panel_id ?? 0) < lastPart, notice: delivery.notice, applicationId: id });
         next.dueAt = null;
@@ -933,10 +935,10 @@ export function createBot({
     if (!await store.finishClientMaterials(order, next)) return;
     if (unavailable) {
       await discardPrompts(chatId, delivery.messageIds);
-      return show(chatId, { applicationId: id, notice: "Не удалось собрать пакет материалов. Исходные файлы остались в чате." });
+      return show(chatId, { applicationId: id, notice: "Не удалось собрать пакет материалов. Вложения сохранены в анкете." });
     }
     if (attempt.uncertain) {
-      return show(chatId, { applicationId: id, notice: "Доставка пакета не подтверждена. Исходные файлы остались в чате." });
+      return show(chatId, { applicationId: id, notice: "Доставка пакета не подтверждена. Вложения сохранены в анкете." });
     }
     if (next.dueAt != null) await queueClientMaterials(id, delay);
   }
@@ -947,7 +949,7 @@ export function createBot({
     if (side === "performer") {
       const acceptance = order.data.acceptance
         ? { text: "✅ Подтверждение отправлено", disabled: {}, style: "success" }
-        : { text: "Подтвердить получение", callback_data: `accept:${order.id}` };
+        : { text: "❇️ Подтвердить получение", callback_data: `accept:${order.id}`, style: "success" };
       rows.push([acceptance]);
     }
     return rows;

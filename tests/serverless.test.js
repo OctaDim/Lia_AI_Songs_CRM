@@ -266,12 +266,15 @@ test("all upload batches are packaged in attachment order immediately before the
   assert.equal(clientPackage.reply_parameters, undefined);
   assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media),
     ["client-lyrics", "client-video", "late-first", "late-second"]);
-  const deleted = sent.findIndex((call) => [...originals, ...album]
-    .every(({ message_id }) => call.message_ids?.includes(message_id)));
   const calendar = sent.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
   const review = sent.findIndex((call) => (call.caption ?? call.text)?.includes("Обязательно проверьте заявку"));
   const summary = sent.findIndex((call) => call.caption?.includes("Новая заявка №"));
-  assert.ok(calendar < sent.indexOf(clientPackage) && sent.indexOf(clientPackage) < deleted && deleted < review && review < summary);
+  const packageIndex = sent.indexOf(clientPackage);
+  assert.ok(calendar < packageIndex && packageIndex < review && review < summary);
+  for (const { message_id } of [...originals, ...album]) {
+    const deleted = sent.findIndex((call) => call.message_ids?.includes(message_id));
+    assert.ok(calendar < deleted && deleted < packageIndex);
+  }
   assert.ok(sent.slice(calendar).some((call) => call.message_ids?.includes(counter)));
   await f.drain();
   await f.drainPerformer();
@@ -282,7 +285,7 @@ test("all upload batches are packaged in attachment order immediately before the
   }
 });
 
-test("original uploads stay in the chat until the whole client package is confirmed", async (t) => {
+test("uploads removed at the calendar can still be packaged after a retry", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const originals = [];
@@ -296,6 +299,8 @@ test("original uploads stay in the chat until the whole client package is confir
   f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT,
     { code: 429, parameters: { retry_after: 30 } });
   await f.press("next");
+  assert.ok(f.calls.some((call) => originals.every((messageId) => call.message_ids?.includes(messageId))));
+  assert.ok((await f.store.latest(CLIENT)).data.files.every((file) => file.sourceRemoved));
   await f.bot.callback(f.callback("date:2026-12-25"));
   f.advance(1);
   await f.bot.advanceChoice({ id });
@@ -303,7 +308,6 @@ test("original uploads stay in the chat until the whole client package is confir
     await f.bot.deliverClientMaterials(f.clientMaterialJobs.shift().input);
   }
   assert.equal((await f.store.application(id)).data.clientMaterials.filesSent, 10);
-  assert.ok(f.calls.every((call) => !call.message_ids?.some((messageId) => originals.includes(messageId))));
   f.clientMaterialJobs.length = 0;
   f.restart();
   f.advance(30);
@@ -339,14 +343,13 @@ test("returning through the calendar hides the package and keeps earlier uploads
   assert.deepEqual(packages[1].rich_message.media.map(({ media }) => media.media), ["old-material", "second-material"]);
 });
 
-test("a permanently unavailable client package leaves the originals available at review", async (t) => {
+test("a permanently unavailable client package keeps attachment references at review", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
   const file = f.input({ document: { file_id: "unavailable" } });
   await f.bot.message(file);
   f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 413 });
   f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT, { code: 400 });
-  f.rejectOnce("copyMessage", (request) => request.chat_id === CLIENT, { code: 400 });
   const start = f.calls.length;
   await f.press("next");
   await f.press("date:2026-12-25");
@@ -354,8 +357,23 @@ test("a permanently unavailable client package leaves the originals available at
   assert.equal(draft.step, "review");
   assert.equal(draft.clientMaterials, null);
   assert.deepEqual(draft.files.map(({ source }) => source), [file.message_id]);
-  assert.ok(!f.calls.slice(start).some((call) => call.message_ids?.includes(file.message_id)));
-  assert.match(f.panel().text, /Исходные файлы остались в чате/);
+  assert.ok(f.calls.slice(start).some((call) => call.message_ids?.includes(file.message_id)));
+  assert.match(f.panel().text, /Вложения сохранены в анкете/);
+});
+
+test("a photo removed at the calendar can be delivered by its original file ID", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  await f.bot.message(f.input({ photo: [{ file_id: "native-photo" }] }));
+  await f.press("next");
+  f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 413 });
+  f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT, { code: 400 });
+  const start = f.calls.length;
+  await f.press("date:2026-12-25");
+  const delivery = f.calls.slice(start);
+  assert.ok(delivery.some((call) => call.method === "sendPhoto" && call.photo === "native-photo"));
+  assert.ok(delivery.every((call) => call.method !== "copyMessage"));
+  assert.equal((await f.store.latest(CLIENT)).data.clientMaterials.filesSent, 1);
 });
 
 test("client review and final summary keep the shared banner when Telegram rejects a caption", async (t) => {
@@ -699,8 +717,9 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal(acknowledged().length, 0);
   assert.ok(f.panel(CLIENT).reply_markup.inline_keyboard.flat().some(({ text }) => text === "✨ Новый заказ"));
   const performerPanel = f.panel(PERFORMER);
-  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "Подтвердить получение");
+  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "❇️ Подтвердить получение");
   assert.ok(accept);
+  assert.equal(accept.style, "success");
   assert.equal(accept.disabled, undefined);
   f.rejectOnce("editMessageReplyMarkup", (request) => request.chat_id === PERFORMER,
     { code: 429, parameters: { retry_after: 2 } });
@@ -743,7 +762,7 @@ test("a performer or owner ordering as a client gets no acknowledgement notifica
     const order = await f.store.application(id);
     const accept = f.calls.filter(({ chat_id }) => chat_id === roles.performer)
       .flatMap((call) => call.reply_markup?.inline_keyboard?.flat() ?? [])
-      .find(({ text }) => text === "Подтвердить получение");
+      .find(({ text }) => text === "❇️ Подтвердить получение");
     assert.ok(accept);
     await f.bot.callback({
       id: "staff-accept", from: { id: roles.performer }, data: accept.callback_data,
@@ -2172,7 +2191,7 @@ test("disabled uploads are skipped for every service and existing attachments ar
   f.restart();
   await f.bot.callback(oldButton);
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
-  assert.deepEqual((await f.store.latest(CLIENT)).data.files, files);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files, [{ ...files[0], sourceRemoved: true }]);
   assert.ok(f.calls.every((call) => call.photo !== "clip-hint-file"));
 });
 
@@ -2215,6 +2234,21 @@ test("clip upload stops at forty photos and documents", async (t) => {
   assert.match(f.panel().text, /Всего — 40/);
   assert.equal(f.calls.at(-1).text, "⚠️ Файлы не прикреплены. Превышен лимит - максимум 50 файлов. "
     + "Возможно прикрепить до 40 фото и документов, до 10 видео, всего - до 50 файлов");
+  const { files, fileLimitWarnings: [warning] } = (await f.store.latest(CLIENT)).data;
+  assert.ok(Number.isSafeInteger(warning));
+  const start = f.calls.length;
+  f.restart();
+  await f.press("next");
+  const transition = f.calls.slice(start);
+  const calendar = transition.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
+  const removed = transition.findIndex((call) => call.message_ids?.includes(warning));
+  assert.ok(calendar >= 0 && removed > calendar);
+  assert.ok(files.every(({ source }) => transition[removed].message_ids.includes(source)));
+  assert.deepEqual((await f.store.latest(CLIENT)).data.fileLimitWarnings, []);
+  await f.press("date:2026-12-25");
+  assert.ok(f.calls.slice(start).every((call) => !call.text?.includes("Превышен лимит")));
+  const packageMessage = f.calls.slice(start).find(isMaterialPackage);
+  assert.equal(packageMessage.rich_message.media.length, 40);
 });
 
 test("an overflowing clip album is rejected atomically and all its messages are removed", async (t) => {
@@ -2273,6 +2307,28 @@ test("an overflowing clip album is rejected atomically and all its messages are 
   const removed = transition.findIndex((call) => call.method === "deleteMessages" && call.message_ids.includes(warningId));
   assert.ok(calendar >= 0 && removed > calendar);
   assert.equal((await f.store.latest(CLIENT)).data.clipUploads[0].warningMessageId, null);
+});
+
+test("review retries removal of a warning the calendar could not delete", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  for (let index = 0; index <= 10; index++) {
+    await f.bot.message(f.input({ document: { file_id: `video-${index}`, mime_type: "video/mp4" } }));
+  }
+  const { fileLimitWarnings: [warningId] } = (await f.store.latest(CLIENT)).data;
+  f.rejectOnce("deleteMessages", (request) => request.message_ids.includes(warningId),
+    { code: 429, parameters: { retry_after: 1 } });
+  await f.press("next");
+  assert.deepEqual((await f.store.latest(CLIENT)).data.fileLimitWarnings, [warningId]);
+  const start = f.calls.length;
+  f.restart();
+  await f.press("date:2026-12-25");
+  const outgoing = f.calls.slice(start);
+  const removed = outgoing.findIndex((call) => call.message_ids?.includes(warningId));
+  const packageIndex = outgoing.findIndex(isMaterialPackage);
+  assert.ok(removed >= 0 && removed < packageIndex);
+  assert.equal(outgoing[packageIndex].rich_message.media.length, 10);
+  assert.deepEqual((await f.store.latest(CLIENT)).data.fileLimitWarnings, []);
 });
 
 test("clip albums use their full size and are processed in arrival order", async (t) => {

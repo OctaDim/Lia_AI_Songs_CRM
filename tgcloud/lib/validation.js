@@ -62,6 +62,7 @@ export function incomingCallback(query) {
 function storedFile(file) {
   return object(file) && MEDIA_TYPES.has(file.kind) && string(file.fileId) && positiveId(file.source)
     && (file.size == null || nonnegative(file.size))
+    && optional(file.sourceRemoved, (removed) => typeof removed === "boolean")
     && [file.name, file.mimeType, file.caption].every((value) => value == null || typeof value === "string");
 }
 
@@ -69,6 +70,7 @@ export function validateDraft(value) {
   if (!object(value) || !DRAFT_STEPS.has(value.step) || !nonnegative(value.page) || !object(value.answers)
       || !Object.values(value.answers).every((answer) => answer == null || typeof answer === "string")
       || !Array.isArray(value.files) || !value.files.every(storedFile)
+      || !optional(value.fileLimitWarnings, (ids) => Array.isArray(ids) && ids.every(positiveId))
       || (value.quote != null && (!string(value.quote.price) || !string(value.quote.deposit)))
       || (value.dateView != null && (!Array.isArray(value.dateView) || value.dateView.length !== 2
         || !value.dateView.every(positiveId) || value.dateView[1] > 12))) {
