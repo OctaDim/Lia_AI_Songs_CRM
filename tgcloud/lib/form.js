@@ -387,6 +387,7 @@ export function render(application, now, { reviewHeading = REVIEW_HEADING } = {}
       `📦 Всего — ${total}`,
     ].join("\n");
     if (draft.files.length) rows.push([button("Убрать материалы", "🗑", "clear")]);
+    else rows.push([button("Пропустить", "⏭️", "files:skip", BUTTON_ACCENT)]);
   } else if (step === "date") {
     [text, rows] = calendarPage(draft, now);
   } else {

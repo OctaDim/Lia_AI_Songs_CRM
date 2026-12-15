@@ -147,6 +147,41 @@ test("one upload split across albums moves the material counter once below the e
     files.map(({ message_id }) => message_id));
 });
 
+test("materials show Skip immediately below the message only while the draft has no files", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const buttons = () => f.panel().reply_markup.inline_keyboard.map((row) => row.map(({ text }) => text));
+  const navigation = [["↩ Вернуться", "➡ Дальше"], ["🏠 В начало"]];
+  const emptyRows = [["⏭️ Пропустить"], ...navigation];
+  assert.deepEqual(buttons(), emptyRows);
+  assert.equal(f.panel().reply_markup.inline_keyboard[0][0].style, "danger");
+  assert.match(f.panel().text, /PDF\. Можно пропустить\./);
+  await f.press("files:skip");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
+
+  await f.press("back");
+  assert.deepEqual(buttons(), emptyRows);
+  const file = f.input({ document: { file_id: "lyrics" } });
+  await f.bot.message(file);
+  const filledRows = [["🗑 Убрать материалы"], ...navigation];
+  assert.deepEqual(buttons(), filledRows);
+  const next = f.callback("next");
+  await f.bot.callback({ ...next, data: next.data.replace(/\|next$/, "|files:skip") });
+  let { data } = await f.store.latest(CLIENT);
+  assert.equal(data.step, "files");
+  assert.deepEqual(data.files.map(({ source }) => source), [file.message_id]);
+
+  await f.press("next");
+  await f.press("back");
+  assert.deepEqual(buttons(), filledRows);
+  await f.press("clear");
+  assert.deepEqual(buttons(), emptyRows);
+  await f.press("files:skip");
+  ({ data } = await f.store.latest(CLIENT));
+  assert.equal(data.step, "date");
+  assert.deepEqual(data.files, []);
+});
+
 test("replaying an accepted file can recover the counter below it without counting it twice", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow");
@@ -2548,7 +2583,7 @@ test("clearing materials removes the album warning until a new album is rejected
   const isWarning = (call) => call.method === "sendMessage" && call.text?.startsWith("⚠️ Пакет не прикреплён.");
   const navigation = () => f.panel().reply_markup.inline_keyboard.map((row) => row.map(({ text, callback_data }) => ({
     text, action: callback_data.split("|")[1],
-  }))).filter((row) => row.some(({ action }) => action !== "clear"));
+  }))).filter((row) => row.some(({ action }) => action !== "clear" && action !== "files:skip"));
 
   const rejected = await attachVideos("first");
   const before = (await f.store.latest(CLIENT)).data;
@@ -2887,7 +2922,7 @@ test("the welcome, options, calendar and review retain the exact texts and butto
     "", "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
     "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
     "", "🗂 Фото и документы — 0", "🎬 Видео — 0", "📦 Всего — 0",
-  ].join("\n"), [["↩ Вернуться", "➡ Дальше"], home]);
+  ].join("\n"), [["⏭️ Пропустить"], ["↩ Вернуться", "➡ Дальше"], home]);
   await f.press("next");
   const grid = keyboard();
   assert.equal(f.panel().text, "К какой дате нужна готовая работа?\nМеняйте месяц и год стрелками или нажмите на месяц для выбора из списка.");

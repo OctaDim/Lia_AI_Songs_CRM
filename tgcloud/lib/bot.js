@@ -98,7 +98,8 @@ function callbackChange(draft, row, action, query, now, timestamp, materialsEnab
     draft.receipt = { dueAt: timestamp, reviewPanelId: row.panel_id };
     const { first_name, last_name, username } = query.from;
     submission = { client: { first_name, last_name, username }, now: timestamp };
-  } else if (action === "next" && draft.step !== "review") {
+  } else if ((action === "next" && draft.step !== "review")
+    || (action === "files:skip" && draft.step === "files" && draft.files.length === 0)) {
     advance = true;
   } else if (action === "back") {
     move(draft, -1, now, materialsEnabled);
