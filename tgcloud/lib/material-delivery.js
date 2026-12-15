@@ -49,7 +49,7 @@ function fileCaption(label, caption) {
 export async function sendMaterialPart({ api, ship, makeFile, order, chatId, summaryId, offset, groupSize }) {
   const files = order.data.files;
   const caption = `Материалы к заявке №${order.id}${offset ? ` • с файла ${offset + 1}` : ""}`;
-  const target = { chat_id: chatId, reply_parameters: { message_id: summaryId } };
+  const target = { chat_id: chatId, ...(summaryId != null && { reply_parameters: { message_id: summaryId } }) };
   const rich = groupSize == null;
   const limit = rich ? 50 : groupSize;
   const media = [];
@@ -111,6 +111,7 @@ export async function sendMaterialPart({ api, ship, makeFile, order, chatId, sum
       }));
     } catch (copyError) {
       if (!formatRejected(copyError)) throw copyError;
+      if (summaryId == null) return { unavailable: true };
       message = await ship(() => api.sendMessage({
         ...target, text: `${caption}. Не удалось доставить файл №${offset + 1}. Попросите клиента отправить его повторно.`,
       }));

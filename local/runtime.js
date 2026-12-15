@@ -22,7 +22,8 @@ export function localDeliveryQueue() {
   const scheduled = new Map();
   return {
     async enqueue(name, { id }, { delay = 0 } = {}) {
-      if (!["deliverOrder", "deliverReceipt", "deliverPerformerSummary", "advanceChoice", "finishClipUploads"].includes(name)
+      if (!["deliverOrder", "deliverReceipt", "deliverPerformerSummary", "advanceChoice", "finishClipUploads",
+        "deliverClientMaterials"].includes(name)
         || !Number.isSafeInteger(id)) {
         throw new Error("Неизвестная локальная задача.");
       }
@@ -136,6 +137,10 @@ export async function runLocal({ api, db, shutdown, owner, performer, logger = c
     }),
     runJobs(queue, shutdown.signal, {
       name: "finishClipUploads", handle: bot.finishClipUploads, recover: bot.finishPendingClipUploads, interval: 100,
+    }),
+    runJobs(queue, shutdown.signal, {
+      name: "deliverClientMaterials", handle: bot.deliverClientMaterials,
+      recover: bot.deliverPendingClientMaterials, interval: 100,
     }),
   ];
   try {

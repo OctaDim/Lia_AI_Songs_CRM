@@ -82,6 +82,7 @@ export function validateDraft(value) {
   }
   const performer = value.performerSummary;
   const receipt = value.receipt;
+  const materials = value.clientMaterials;
   const upload = (entry) => object(entry) && string(entry.id) && optional(entry.readyAt, nonnegative)
     && optional(entry.result, (result) => ["accepted", "invalid", "overflow"].includes(result))
     && Array.isArray(entry.members) && entry.members.every((member) => positiveId(member?.source)
@@ -95,6 +96,11 @@ export function validateDraft(value) {
         || !optional(performer.dueAt, nonnegative) || !optional(performer.leaseUntil, nonnegative)
         || !optional(performer.filesSent, (offset) => nonnegative(offset) && offset <= value.files.length)
         || !optional(performer.groupSize, groupSize) || !optional(performer.sendState, sendState)))
+      || (materials != null && (!object(materials) || !nonnegative(materials.filesSent)
+        || materials.filesSent > value.files.length || !Array.isArray(materials.messageIds)
+        || !materials.messageIds.every(positiveId) || !optional(materials.dueAt, nonnegative)
+        || !optional(materials.leaseUntil, nonnegative) || !optional(materials.groupSize, groupSize)
+        || !optional(materials.sendState, sendState)))
       || (receipt != null && (!object(receipt)
         || ![receipt.summaryMessageId, receipt.confirmationMessageId, receipt.reviewPanelId].every((id) => optional(id, positiveId))
         || !optional(receipt.dueAt, nonnegative) || !optional(receipt.leaseUntil, nonnegative)

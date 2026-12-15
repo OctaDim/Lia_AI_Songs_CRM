@@ -217,6 +217,109 @@ const documents = (count) => Array.from({ length: count }, (_, index) => ({
 
 const isMaterialPackage = (request) => request.rich_message?.html.includes("Материалы к заявке №");
 
+test("the client package replaces the uploads below the counter and precedes the calendar and summary", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const originals = [
+    f.input({ document: { file_id: "client-lyrics", file_name: "lyrics.txt" } }),
+    f.input({ document: { file_id: "client-video", file_name: "video.mp4" } }),
+  ];
+  for (const file of originals) await f.bot.message(file);
+  const counter = f.panel().message_id;
+  const start = f.calls.length;
+  const next = f.callback("next");
+  await Promise.all([f.bot.callback(next), f.bot.callback(next)]);
+  await f.drainClientMaterials();
+  await f.press("date:2026-12-25");
+  await f.press("submit");
+  await f.drainReceipts();
+  const sent = f.calls.slice(start);
+  const packages = sent.filter(isMaterialPackage);
+  assert.equal(packages.length, 1);
+  const [clientPackage] = packages;
+  assert.equal(clientPackage.chat_id, CLIENT);
+  assert.equal(clientPackage.reply_parameters, undefined);
+  assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media), ["client-lyrics", "client-video"]);
+  const deleted = sent.findIndex((call) => originals.every(({ message_id }) => call.message_ids?.includes(message_id)));
+  const calendar = sent.findIndex((call) => call.text?.includes("К какой дате нужна готовая работа?"));
+  const summary = sent.findIndex((call) => call.caption?.includes("Новая заявка №"));
+  assert.ok(sent.indexOf(clientPackage) < deleted && deleted < calendar && calendar < summary);
+  assert.ok(sent.slice(calendar).some((call) => call.message_ids?.includes(counter)));
+  await f.drain();
+  await f.drainPerformer();
+  for (const recipient of [OWNER, PERFORMER]) {
+    const workingPackage = f.calls.find((call) => call.chat_id === recipient && isMaterialPackage(call));
+    assert.deepEqual(workingPackage.rich_message, clientPackage.rich_message);
+    assert.ok(workingPackage.reply_parameters.message_id);
+  }
+});
+
+test("original uploads stay in the chat until the whole client package is confirmed", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const originals = [];
+  for (let index = 0; index < 11; index++) {
+    const message = f.input({ document: { file_id: `document-${index}` } });
+    originals.push(message.message_id);
+    await f.bot.message(message);
+  }
+  const { id } = await f.store.latest(CLIENT);
+  f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 413 });
+  f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT,
+    { code: 429, parameters: { retry_after: 30 } });
+  await f.bot.callback(f.callback("next"));
+  for (let index = 0; index < 3; index++) {
+    await f.bot.deliverClientMaterials(f.clientMaterialJobs.shift().input);
+  }
+  assert.equal((await f.store.application(id)).data.clientMaterials.filesSent, 10);
+  assert.ok(f.calls.every((call) => !call.message_ids?.some((messageId) => originals.includes(messageId))));
+  f.clientMaterialJobs.length = 0;
+  f.restart();
+  f.advance(30);
+  await f.bot.deliverPendingClientMaterials();
+  await f.drainClientMaterials();
+  assert.equal(f.calls.filter((call) => call.method === "sendMediaGroup").length, 1);
+  assert.ok(f.calls.some((call) => originals.every((messageId) => call.message_ids?.includes(messageId))));
+  assert.equal((await f.store.application(id)).data.step, "date");
+});
+
+test("returning to cleared materials removes the draft package and keeps the remaining form steps", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  await f.bot.message(f.input({ document: { file_id: "old-material" } }));
+  await f.press("next");
+  const next = await f.store.latest(CLIENT);
+  const [packageId] = next.data.clientMaterials.messageIds;
+  const start = f.calls.length;
+  await f.press("back");
+  assert.equal((await f.store.latest(CLIENT)).data.clientMaterials, undefined);
+  assert.match(f.panel().text, /Всего — 0/);
+  assert.ok(f.calls.slice(start).some((call) => call.message_ids?.includes(packageId)));
+  await f.press("next");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
+  await f.press("date:2026-12-25");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "review");
+  assert.equal(f.calls.filter(isMaterialPackage).length, 1);
+});
+
+test("a permanently unavailable client file leaves the originals and the attachment step available", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  const file = f.input({ document: { file_id: "unavailable" } });
+  await f.bot.message(file);
+  f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 413 });
+  f.rejectOnce("sendDocument", (request) => request.chat_id === CLIENT, { code: 400 });
+  f.rejectOnce("copyMessage", (request) => request.chat_id === CLIENT, { code: 400 });
+  const start = f.calls.length;
+  await f.press("next");
+  const draft = (await f.store.latest(CLIENT)).data;
+  assert.equal(draft.step, "files");
+  assert.equal(draft.clientMaterials, null);
+  assert.deepEqual(draft.files.map(({ source }) => source), [file.message_id]);
+  assert.ok(!f.calls.slice(start).some((call) => call.message_ids?.includes(file.message_id)));
+  assert.match(f.panel().text, /Исходные файлы остались в чате/);
+});
+
 test("one working chat receives all fifty uploaded files and can acknowledge the order", async (t) => {
   const f = fixture(t, { owner: PERFORMER, performer: PERFORMER });
   await f.begin("slideshow");
@@ -237,7 +340,7 @@ test("one working chat receives all fifty uploaded files and can acknowledge the
 
   const order = await f.store.application(id);
   assert.equal(order.summary_id, null);
-  const packages = f.calls.filter(isMaterialPackage);
+  const packages = f.calls.filter((call) => call.chat_id === PERFORMER && isMaterialPackage(call));
   assert.equal(packages.length, 1);
   assert.equal(packages[0].chat_id, PERFORMER);
   assert.equal(packages[0].reply_parameters.message_id, order.data.performerSummary.messageId);
@@ -259,7 +362,7 @@ test("each working recipient gets fifty documents in one reply to their own summ
   await f.drain();
   await f.drainPerformer();
   const order = await f.store.application(id);
-  const replies = f.calls.filter(isMaterialPackage);
+  const replies = f.calls.filter((call) => call.reply_parameters && isMaterialPackage(call));
   assert.equal(replies.length, 2);
   for (const [recipient, summaryId] of [[OWNER, order.summary_id], [PERFORMER, order.data.performerSummary.messageId]]) {
     const packageCall = replies.find(({ chat_id }) => chat_id === recipient);
@@ -270,7 +373,8 @@ test("each working recipient gets fifty documents in one reply to their own summ
     assert.deepEqual(packageCall.rich_message.media.map(({ media }) => media.type), Array(50).fill("document"));
     assert.deepEqual(packageCall.rich_message.media.map(({ media }) => media.media), files.map((file) => file.fileId));
   }
-  assert.ok(!replies.some(({ chat_id }) => chat_id === CLIENT));
+  const clientPackage = f.calls.find((call) => call.chat_id === CLIENT && isMaterialPackage(call));
+  assert.equal(clientPackage.rich_message.media.length, 50);
 });
 
 test("a split package preserves its summary across a retry and does not resend the confirmed album", async (t) => {
@@ -414,14 +518,16 @@ test("two simultaneous clients keep independent working packages and private sum
   await f.drainPerformer();
   await f.drain();
   const packages = f.calls.filter(isMaterialPackage);
-  assert.equal(packages.length, 4);
+  assert.equal(packages.length, 6);
   for (const [id, clientId, prefix] of [[firstOrder, CLIENT, "one-"], [secondOrder, second, "two-"]]) {
     const order = await f.store.application(id);
     const summary = f.panel(clientId);
     assert.match(summary.caption, new RegExp(`Новая заявка №${id}`));
     assert.doesNotMatch(summary.caption, /👤 Клиент — /);
+    const clientPackage = packages.find((call) => call.chat_id === clientId);
+    assert.deepEqual(clientPackage.rich_message.media.map(({ media }) => media.media), files(prefix).map(({ fileId }) => fileId));
     for (const [recipient, messageId] of [[OWNER, order.summary_id], [PERFORMER, order.data.performerSummary.messageId]]) {
-      const call = packages.find((entry) => entry.chat_id === recipient && entry.reply_parameters.message_id === messageId);
+      const call = packages.find((entry) => entry.chat_id === recipient && entry.reply_parameters?.message_id === messageId);
       assert.ok(call);
       assert.match(call.rich_message.html, new RegExp(`Материалы к заявке №${id}`));
       assert.deepEqual(call.rich_message.media.map(({ media }) => media.media), files(prefix).map(({ fileId }) => fileId));
@@ -446,7 +552,7 @@ test("file IDs and available original bytes survive packaging across size limits
   await f.drain();
   await f.drainPerformer();
   assert.deepEqual(f.calls.filter(({ method }) => method === "getFileContent").map(({ fileId }) => fileId),
-    ["native-small", "native-small"]);
+    ["native-small", "native-small", "native-small"]);
   for (const { rich_message: rich } of f.calls.filter(isMaterialPackage)) {
     assert.deepEqual(rich.media.map(({ media }) => media.type), ["document", "video", "document"]);
     assert.equal(rich.media[0].media.media, "huge-document");
@@ -570,6 +676,7 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
   const queued = [];
   const choiceJobs = [];
   const clipUploadJobs = [];
+  const clientMaterialJobs = [];
   const receiptJobs = [];
   const performerJobs = [];
   const faults = [];
@@ -618,6 +725,10 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
       }
       if (name === "finishClipUploads") {
         clipUploadJobs.push({ input, options });
+        return;
+      }
+      if (name === "deliverClientMaterials") {
+        clientMaterialJobs.push({ input, options });
         return;
       }
       if (name === "deliverReceipt") {
@@ -686,6 +797,14 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
       data: selected.callback_data,
     };
   };
+  async function drainClientMaterials() {
+    while (clientMaterialJobs.length) {
+      const job = clientMaterialJobs.shift();
+      currentTime += (job.options?.delay ?? 0) * 1000;
+      await bot.deliverClientMaterials(job.input);
+    }
+  }
+
   const press = async (action, username, chatId) => {
     await bot.callback(callback(action, username, chatId));
     const job = choiceJobs.shift();
@@ -693,6 +812,7 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
       currentTime += (job.options?.delay ?? 0) * 1000;
       await bot.advanceChoice(job.input);
     }
+    await drainClientMaterials();
   };
 
   async function begin(service, { duration, currency = "BYN", speed = "normal", chatId = CLIENT } = {}) {
@@ -714,7 +834,7 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
 
   return {
     bot, store, panel, input, press, callback, begin, calls, queued, choiceJobs, clipUploadJobs, receiptJobs,
-    performerJobs,
+    performerJobs, clientMaterialJobs, drainClientMaterials,
     timestamp: () => currentTime / 1000,
     advance(seconds) { currentTime += seconds * 1000; },
     restart() {

@@ -10,7 +10,10 @@ const DELIVERY_LEASES = {
   owner: { lease: "lease_until", state: "$.ownerSendState" },
   performer: { lease: "json_extract(data, '$.performerSummary.leaseUntil')", state: "$.performerSummary.sendState" },
   client: { lease: "json_extract(data, '$.receipt.leaseUntil')", state: "$.receipt.sendState" },
+  materials: { lease: "json_extract(data, '$.clientMaterials.leaseUntil')", state: "$.clientMaterials.sendState" },
 };
+const CLIENT_MATERIALS_DUE = `client IS NULL AND json_extract(data, '$.clientMaterials.dueAt') <= :now
+  AND COALESCE(${DELIVERY_LEASES.materials.lease}, 0) <= :now AND ${CURRENT_APPLICATION}`;
 
 function available(state) {
   return `COALESCE(json_extract(data, '${state}'), '') NOT IN ('sending', 'uncertain')`;
@@ -150,6 +153,40 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
       );
     },
 
+    async dueClientMaterials(now) {
+      return db.all(
+        `SELECT id FROM applications WHERE ${CLIENT_MATERIALS_DUE} AND ${available(DELIVERY_LEASES.materials.state)}
+         ORDER BY json_extract(data, '$.clientMaterials.dueAt'), id LIMIT 3`, { ":now": now },
+      );
+    },
+
+    async claimClientMaterials(id, now) {
+      const lease = now + 120;
+      const result = await db.run(
+        `UPDATE applications SET data = json_set(data, '$.clientMaterials.leaseUntil', :lease)
+         WHERE id = :id AND ${CLIENT_MATERIALS_DUE} AND ${available(DELIVERY_LEASES.materials.state)}`,
+        { ":id": id, ":now": now, ":lease": lease },
+      );
+      if (result.rowsAffected !== 1) return null;
+      return unpack(await db.get(
+        `SELECT * FROM applications WHERE id = :id AND ${DELIVERY_LEASES.materials.lease} = :lease`,
+        { ":id": id, ":lease": lease }));
+    },
+
+    async finishClientMaterials(row, delivery, draft = null) {
+      if (draft) validateDraft(draft);
+      const result = await db.run(
+        `UPDATE applications SET data = json_set(COALESCE(json(:draft), data), '$.clientMaterials', json(:delivery)),
+          version = version + (:draft IS NOT NULL)
+         WHERE id = :id AND version = :version AND ${DELIVERY_LEASES.materials.lease} = :lease
+           AND ${CURRENT_APPLICATION}`,
+        { ":id": row.id, ":version": row.version, ":lease": row.data.clientMaterials.leaseUntil,
+          ":draft": draft ? JSON.stringify(draft) : null,
+          ":delivery": JSON.stringify(delivery ? { ...delivery, leaseUntil: 0 } : null) },
+      );
+      return result.rowsAffected === 1;
+    },
+
     async claim(id, now) {
       const result = await db.run(
         `UPDATE applications SET lease_until = :lease
@@ -163,12 +200,14 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
 
     async beginSend(row, side, now) {
       const { lease, state } = DELIVERY_LEASES[side];
-      const expected = side === "owner" ? row.lease_until
-        : side === "performer" ? row.data.performerSummary.leaseUntil : row.data.receipt.leaseUntil;
+      const leases = {
+        owner: row.lease_until, performer: row.data.performerSummary?.leaseUntil,
+        client: row.data.receipt?.leaseUntil, materials: row.data.clientMaterials?.leaseUntil,
+      };
       const result = await db.run(
         `UPDATE applications SET data = json_set(data, '${state}', 'sending')
          WHERE id = :id AND ${lease} = :lease AND ${lease} > :now`,
-        { ":id": row.id, ":lease": expected, ":now": now },
+        { ":id": row.id, ":lease": leases[side], ":now": now },
       );
       return result.rowsAffected === 1;
     },
