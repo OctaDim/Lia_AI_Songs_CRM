@@ -1333,8 +1333,8 @@ test("changing service clears incompatible duration and files", async (t) => {
   assert.equal((await f.store.latest(CLIENT)).data.files.length, 1);
   await f.press("back");
   await f.press("option:mp3");
-  const currencyLabels = () => f.panel().reply_markup.inline_keyboard.slice(0, 2).map(([b]) => b.text);
-  const expectedCurrencies = ["🇧🇾 Белорусские руб.", "🇷🇺 Российские руб."];
+  const currencyLabels = () => f.panel().reply_markup.inline_keyboard.slice(0, 2).map((row) => row.map((b) => b.text));
+  const expectedCurrencies = [["🇧🇾 Белорусские руб"], ["🇷🇺 Российские руб"]];
   assert.deepEqual(currencyLabels(), expectedCurrencies);
   await f.press("option:BYN");
   await f.press("back");

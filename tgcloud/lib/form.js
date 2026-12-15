@@ -17,8 +17,8 @@ export const DURATIONS = {
 };
 
 const CURRENCIES = {
-  BYN: { name: "BYN", label: "Белорусские руб.", icon: "🇧🇾" },
-  RUB: { name: "₽", label: "Российские руб.", icon: "🇷🇺" },
+  BYN: { name: "BYN", label: "Белорусские руб", icon: "🇧🇾" },
+  RUB: { name: "₽", label: "Российские руб", icon: "🇷🇺" },
 };
 const SPEEDS = {
   normal: { name: "Обычный — 1–2 недели", icon: "🗓" },
