@@ -187,7 +187,7 @@ test("replaying an accepted file can recover the counter below it without counti
   await f.begin("slideshow");
   assert.equal(f.panel().photo, "clip-hint-file");
   assert.equal(f.panel().text, [
-    "📎 Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF. Можно пропустить.",
+    "ℹ️ Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF. Можно пропустить.",
     "",
     "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
     "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
@@ -1401,7 +1401,7 @@ test("changing service clears incompatible duration and files", async (t) => {
 test("cartoon reference uploads open after wishes and when going back from the calendar", async (t) => {
   const f = fixture(t);
   await f.begin("cartoon", { duration: "short" });
-  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
   await f.bot.message(f.input({ photo: [{ file_id: "reference-photo" }] }));
   await f.bot.message(f.input({ video: { file_id: "reference-video" } }));
   assert.deepEqual((await f.store.latest(CLIENT)).data.files.map((file) => file.fileId),
@@ -1410,7 +1410,7 @@ test("cartoon reference uploads open after wishes and when going back from the c
   await f.press("next");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа\?/);
   await f.press("back");
-  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files.map((file) => file.fileId),
     ["reference-photo", "reference-video"]);
   await f.press("back");
@@ -1422,10 +1422,10 @@ test("cartoon reference uploads open after wishes and when going back from the c
   f.advance(job.options.delay);
   f.restart();
   await f.bot.advanceChoice(job.input);
-  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
   await f.press("back");
   await f.bot.message(f.input({ text: "Лирическая" }));
-  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
 });
 
 test("a deadline that becomes today in Minsk is rejected at submission", async (t) => {
@@ -2322,7 +2322,7 @@ test("clip materials move the menu below uploads, clear explicitly and survive n
   await f.begin("clip");
   const deleted = () => f.calls.filter((m) => m.method === "deleteMessages").flatMap((m) => m.message_ids);
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.match(f.panel().caption, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().caption, /^ℹ️ Нажмите на скрепку внизу/);
   assert.match(f.panel().caption, /🗂 Фото и документы — 0\n🎬 Видео — 0/);
 
   const oldMenu = f.panel().message_id;
@@ -2398,7 +2398,7 @@ test("an MP3 order opens optional file uploads before the calendar", async (t) =
   await f.begin("mp3");
   assert.equal((await f.store.latest(CLIENT)).data.step, "files");
   assert.equal(f.panel().photo, "clip-hint-file");
-  assert.match(f.panel().text, /^📎 Нажмите на скрепку внизу/);
+  assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
   await f.press("next");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
   await f.press("back");
@@ -2918,7 +2918,7 @@ test("the welcome, options, calendar and review retain the exact texts and butto
   await f.press("story:none");
   await f.press("wishes:skip");
   labels([
-    "📎 Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF. Можно пропустить.",
+    "ℹ️ Нажмите на скрепку внизу, чтобы прикрепить фотографии, видео или документы, например, текст песни в TXT, DOC или PDF. Можно пропустить.",
     "", "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
     "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
     "", "🗂 Фото и документы — 0", "🎬 Видео — 0", "📦 Всего — 0",
