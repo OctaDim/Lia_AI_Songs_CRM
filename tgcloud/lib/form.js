@@ -305,7 +305,7 @@ export function summary(draft, heading, contact) {
   let text = heading ? `${heading}\n\n` : "";
   const entities = heading ? [{ type: "bold", offset: 0, length: heading.length }] : [];
   for (const [index, group] of groups.entries()) {
-    if (index > 0) text += "\n\n┄┄┄┄┄┄┄┄\n\n";
+    if (index > 0) text += "\n\n";
     for (const [line, [label, value, gap = ""]] of group.entries()) {
       const answer = value ?? "не указано";
       if (line > 0) text += "\n";
