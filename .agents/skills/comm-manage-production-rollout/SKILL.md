@@ -1,6 +1,6 @@
 ---
 name: comm-manage-production-rollout
-description: Use when checking release artifact contents or a live release, preparing a production rollout, or recovering from failed or partial deployments. Covers tag push, auto-deploy push or merge, CI dispatch, live migration or rollback.
+description: Use when checking release artifact contents, restricted runtimes or a live release, preparing a production rollout, or recovering from failed or partial deployments. Covers tag push, auto-deploy push or merge, CI dispatch, live migration or rollback.
 ---
 
 # Manage a production rollout
@@ -10,8 +10,8 @@ Inputs: authorized scope, environment, exact release artifact and trigger.
 Перед согласованием production-миграции прочитай файл
 `harness/common/skills/comm-verify-database-migrations/SKILL.md`.
 
-Когда выпуск добавляет или меняет обязательный ресурс, а артефакт собирается
-из заданного списка файлов, прочитай файл `harness/common/skills/comm-manage-production-rollout/references/artifact-contents.md`.
+Когда выпуск меняет обязательный ресурс в артефакте со списком файлов или
+пакет работает в среде с иными импортами, API, правами или файлами, прочитай файл `harness/common/skills/comm-manage-production-rollout/references/artifact-contents.md`.
 
 1. Before triggering a rollout, require an explicit deploy instruction. Perform
    only authorized read-only preflight. Show environment, exact SHA or immutable

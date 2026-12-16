@@ -151,8 +151,8 @@ test("materials show Skip immediately below the message only while the draft has
   const f = fixture(t);
   await f.begin("slideshow");
   const buttons = () => f.panel().reply_markup.inline_keyboard.map((row) => row.map(({ text }) => text));
-  const navigation = [["↩ Вернуться", "➡ Дальше"], ["🏠 В начало"]];
-  const emptyRows = [["⏭️ Пропустить"], ...navigation];
+  const home = ["🏠 В начало"];
+  const emptyRows = [["⏭️ Пропустить"], ["↩ Вернуться"], home];
   assert.deepEqual(buttons(), emptyRows);
   assert.equal(f.panel().reply_markup.inline_keyboard[0][0].style, "danger");
   assert.match(f.panel().text, /PDF\. Можно пропустить\./);
@@ -163,7 +163,7 @@ test("materials show Skip immediately below the message only while the draft has
   assert.deepEqual(buttons(), emptyRows);
   const file = f.input({ document: { file_id: "lyrics" } });
   await f.bot.message(file);
-  const filledRows = [["🗑 Убрать материалы"], ...navigation];
+  const filledRows = [["🗑 Убрать файлы"], ["↩ Вернуться", "➡ Дальше"], home];
   assert.deepEqual(buttons(), filledRows);
   const next = f.callback("next");
   await f.bot.callback({ ...next, data: next.data.replace(/\|next$/, "|files:skip") });
@@ -172,6 +172,7 @@ test("materials show Skip immediately below the message only while the draft has
   assert.deepEqual(data.files.map(({ source }) => source), [file.message_id]);
 
   await f.press("next");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
   await f.press("back");
   assert.deepEqual(buttons(), filledRows);
   await f.press("clear");
@@ -271,10 +272,8 @@ test("an album is checked atomically against each file category for any service"
 });
 
 async function submitWithMaterials(f, files, chatId = CLIENT) {
-  await f.begin("slideshow", { chatId });
-  const draft = await f.store.latest(chatId);
-  assert.ok(await f.store.save(draft, { ...draft.data, files }));
-  await f.press("next", undefined, chatId);
+  await f.begin("slideshow", { chatId, files });
+  await f.press(files.length ? "next" : "files:skip", undefined, chatId);
   await f.press("date:2026-12-25", undefined, chatId);
   await f.press("submit", undefined, chatId);
   return (await f.store.latest(chatId)).id;
@@ -408,7 +407,7 @@ test("the calendar hides uploads and Back restores the same albums and singles b
   assert.match(f.panel().text, /🗂 Фото и документы — 0\n🎬 Видео — 0\n📦 Всего — 0/);
   await f.bot.message(first[0]);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
-  await f.press("next");
+  await f.press("files:skip");
   await f.press("date:2026-12-25");
   assert.equal(f.calls.slice(start).filter(isMaterialPackage).length, 0);
 });
@@ -468,7 +467,7 @@ test("cleared album messages are retried after Telegram throttles deletion and t
   f.restart();
   f.advance(1);
   const start = f.calls.length;
-  await f.press("next");
+  await f.press("files:skip");
   assert.ok(f.calls.slice(start).some(deletesAlbum));
   const { data } = await f.store.latest(CLIENT);
   assert.deepEqual(data.clearedMaterialMessageIds, []);
@@ -908,9 +907,9 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal(acknowledged().length, 0);
   assert.ok(f.panel(CLIENT).reply_markup.inline_keyboard.flat().some(({ text }) => text === "✨ Новый заказ"));
   const performerPanel = f.panel(PERFORMER);
-  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "❇️ Подтвердить получение");
+  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "Подтвердить получение");
   assert.ok(accept);
-  assert.equal(accept.style, "success");
+  assert.equal(accept.style, "danger");
   assert.equal(accept.disabled, undefined);
   f.rejectOnce("editMessageReplyMarkup", (request) => request.chat_id === PERFORMER,
     { code: 429, parameters: { retry_after: 2 } });
@@ -953,7 +952,7 @@ test("a performer or owner ordering as a client gets no acknowledgement notifica
     const order = await f.store.application(id);
     const accept = f.calls.filter(({ chat_id }) => chat_id === roles.performer)
       .flatMap((call) => call.reply_markup?.inline_keyboard?.flat() ?? [])
-      .find(({ text }) => text === "❇️ Подтвердить получение");
+      .find(({ text }) => text === "Подтвердить получение");
     assert.ok(accept);
     await f.bot.callback({
       id: "staff-accept", from: { id: roles.performer }, data: accept.callback_data,
@@ -1120,7 +1119,7 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
     await drainClientMaterials();
   };
 
-  async function begin(service, { duration, currency = "BYN", speed = "normal", chatId = CLIENT } = {}) {
+  async function begin(service, { duration, currency = "BYN", speed = "normal", chatId = CLIENT, files } = {}) {
     const choose = (action) => press(action, undefined, chatId);
     await bot.message(input({ text: "/start" }, chatId));
     assert.match(panel(chatId).text, /💳 <b>Предоплата<\/b> — 50%/);
@@ -1133,6 +1132,10 @@ function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFOR
     assert.equal(panel(chatId).text, "🎉 Какой повод для заказа? Если повода нет, нажмите кнопку «Просто так» или напишите свой повод ниже.");
     for (const text of ["День рождения", "Для мамы Анны", "История о путешествии"]) {
       await bot.message(input({ text }, chatId));
+    }
+    if (files?.length) {
+      const draft = await store.latest(chatId);
+      assert.ok(await store.save(draft, { ...draft.data, files }));
     }
     await choose("next");
   }
@@ -1205,6 +1208,9 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
   assert.deepEqual(calendarRows[0].map((b) => b.callback_data.split("|")[1]), ["noop", "noop", "year:2027"]);
   assert.deepEqual(calendarRows[1].map((b) => b.text), ["\u2800", "📅 Декабрь", "▶"]);
   assert.ok(calendarRows.slice(0, 2).flat().every((b) => b.style === undefined));
+  assert.deepEqual(calendarRows[2].map((b) => b.text), ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]);
+  assert.deepEqual(calendarRows[2].map((b) => b.style),
+    ["primary", "primary", "primary", "primary", "primary", "danger", "danger"]);
   const emptyCells = [calendarRows[3][0], ...calendarRows.at(-3).slice(-3)];
   assert.deepEqual(emptyCells.map((b) => b.style), ["primary", "primary", "danger", "danger"]);
   for (const cell of emptyCells) {
@@ -1212,10 +1218,10 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
     assert.match(cell.callback_data, /\|noop$/);
   }
   const calendar = calendarRows.flat();
-  for (const label of ["· Пн", "· Пт", "● 15", "× 14"]) {
+  for (const label of ["● 15", "× 14"]) {
     assert.equal(calendar.find((b) => b.text === label)?.style, "primary");
   }
-  for (const label of ["• Сб", "• Вс", "● 19", "● 20", "× 13"]) {
+  for (const label of ["● 19", "● 20", "× 13"]) {
     assert.equal(calendar.find((b) => b.text === label)?.style, "danger");
   }
   for (const day of [13, 14]) {
@@ -1292,7 +1298,7 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
 test("an open old year picker resumes in the calendar grid", async (t) => {
   const f = fixture(t);
   await f.begin("mp3");
-  await f.press("next");
+  await f.press("files:skip");
   const oldButton = f.callback("months");
   oldButton.data = oldButton.data.replace(/\|months$/, "|years:2038");
   const draft = await f.store.latest(CLIENT);
@@ -1324,7 +1330,7 @@ test("an open old year picker resumes in the calendar grid", async (t) => {
 test("month picker shows bookable months like days and rejects a month when its last date expires", async (t) => {
   const f = fixture(t);
   await f.begin("mp3");
-  await f.press("next");
+  await f.press("files:skip");
   await f.press("months");
   const rows = f.panel().reply_markup.inline_keyboard;
   assert.deepEqual(rows[0].map((b) => b.text), ["\u2800", "📆 2026", "▶"]);
@@ -1381,7 +1387,7 @@ test("changing service clears incompatible duration and files", async (t) => {
   await f.bot.message(f.input({ text: "Для мамы Анны" }));
   await f.bot.message(f.input({ text: "История о путешествии" }));
   await f.press("next");
-  await f.press("next");
+  await f.press("files:skip");
   for (const day of [13, 14]) {
     const query = f.callback("date:2026-12-19");
     await f.bot.callback({ ...query, data: query.data.replace(/19$/, String(day)) });
@@ -1431,7 +1437,7 @@ test("cartoon reference uploads open after wishes and when going back from the c
 test("a deadline that becomes today in Minsk is rejected at submission", async (t) => {
   const f = fixture(t);
   await f.begin("mp3");
-  await f.press("next");
+  await f.press("files:skip");
   await f.press("date:2026-12-15");
   f.advance(Date.parse("2026-12-14T21:00:00Z") / 1000 - f.timestamp());
   await f.press("submit");
@@ -1447,7 +1453,7 @@ test("a deadline that becomes today in Minsk is rejected at submission", async (
 test("drafts from the old time picker resume at review", async (t) => {
   const f = fixture(t);
   await f.begin("mp3");
-  await f.press("next");
+  await f.press("files:skip");
   await f.bot.callback(f.callback("date:2026-12-19"));
   const pending = await f.store.latest(CLIENT);
   pending.data.pending.next.step = "time";
@@ -1482,7 +1488,7 @@ test("drafts from the old time picker resume at review", async (t) => {
 test("scheduled retry restores delivery and the owner can reply if the ID link is rejected", async (t) => {
   const f = fixture(t);
   await f.begin("slideshow", { currency: "RUB" });
-  await f.press("next");
+  await f.press("files:skip");
   await f.press("date:2026-12-28");
   assert.match(f.panel().text, /Цена — По согласованию/);
   f.rejectEnqueueOnce();
@@ -1516,7 +1522,7 @@ test("a full review preserves bold answers and its working summary keeps the ill
   const draft = await f.store.latest(CLIENT);
   const story = "🎶 <история> " + "я".repeat(1350);
   assert.ok(await f.store.save(draft, { ...draft.data, answers: { ...draft.data.answers, story } }));
-  await f.press("next");
+  await f.press("files:skip");
   await f.press("date:2026-12-19");
 
   const review = f.panel();
@@ -2399,7 +2405,7 @@ test("an MP3 order opens optional file uploads before the calendar", async (t) =
   assert.equal((await f.store.latest(CLIENT)).data.step, "files");
   assert.equal(f.panel().photo, "clip-hint-file");
   assert.match(f.panel().text, /^ℹ️ Нажмите на скрепку внизу/);
-  await f.press("next");
+  await f.press("files:skip");
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
   await f.press("back");
   assert.equal((await f.store.latest(CLIENT)).data.step, "files");
@@ -2595,9 +2601,9 @@ test("clearing materials removes the album warning until a new album is rejected
   await f.press("clear");
   assert.ok(f.calls.slice(start).some((call) => call.method === "deleteMessages" && call.message_ids.includes(warningId)));
   assert.match(f.panel().text, /🗂 Фото и документы — 0\n🎬 Видео — 0\n📦 Всего — 0/);
-  assert.deepEqual(navigation(), initialNavigation);
+  assert.deepEqual(navigation(), initialNavigation.map((row) => row.filter(({ action }) => action !== "next")));
 
-  await f.press("next");
+  await f.press("files:skip");
   f.restart();
   await f.press("back");
   for (const file of rejected) await f.bot.message(file);
@@ -2922,8 +2928,8 @@ test("the welcome, options, calendar and review retain the exact texts and butto
     "", "⚠️ Ограничение: до 40 фото и документов, до 10 видео, всего максимум 50 файлов.",
     "💬 Материалы можно отправить исполнителю позже в личном диалоге.",
     "", "🗂 Фото и документы — 0", "🎬 Видео — 0", "📦 Всего — 0",
-  ].join("\n"), [["⏭️ Пропустить"], ["↩ Вернуться", "➡ Дальше"], home]);
-  await f.press("next");
+  ].join("\n"), [["⏭️ Пропустить"], ["↩ Вернуться"], home]);
+  await f.press("files:skip");
   const grid = keyboard();
   assert.equal(f.panel().text, "К какой дате нужна готовая работа?\nМеняйте месяц и год стрелками или нажмите на месяц для выбора из списка.");
   await f.press("months");
@@ -3039,7 +3045,7 @@ test("final summaries retain the role-specific text, button order and acceptance
   ];
   for (const [chatId, contact, action] of [
     [CLIENT, "Чат с исполнителем", "✨ Новый заказ"],
-    [PERFORMER, "Чат с клиентом", "❇️ Подтвердить получение"],
+    [PERFORMER, "Чат с клиентом", "Подтвердить получение"],
     [OWNER, "Открыть чат с клиентом", null],
   ]) {
     const sent = f.calls.find((call) => isOrderSummary(call, chatId, id));
@@ -3049,7 +3055,7 @@ test("final summaries retain the role-specific text, button order and acceptance
       `<b>Новая заявка №${id}</b>`, "", ...fields, "", `Чтобы открыть личный чат, нажмите «${contact}» под этой сводкой.`,
     ].join("\n"));
     const expectedRows = [[{ text: `💬 ${contact}`, style: "danger" }]];
-    if (action) expectedRows.push([{ text: action, style: chatId === PERFORMER ? "success" : "danger" }]);
+    if (action) expectedRows.push([{ text: action, style: "danger" }]);
     assert.deepEqual(sent.reply_markup.inline_keyboard.map((row) => row.map(({ text, style }) => ({ text, style }))), expectedRows);
   }
   const start = f.calls.length;
