@@ -1062,7 +1062,7 @@ export function createBot({
     if (side === "performer") {
       const acceptance = order.data.acceptance
         ? { text: "✅ Подтверждение отправлено", disabled: {}, style: "success" }
-        : { text: "❇️ Подтвердить получение", callback_data: `accept:${order.id}`, style: "success" };
+        : { text: "Подтвердить получение", callback_data: `accept:${order.id}`, style: BUTTON_ACCENT };
       rows.push([acceptance]);
     }
     return rows;

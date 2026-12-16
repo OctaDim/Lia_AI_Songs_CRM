@@ -907,9 +907,9 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal(acknowledged().length, 0);
   assert.ok(f.panel(CLIENT).reply_markup.inline_keyboard.flat().some(({ text }) => text === "✨ Новый заказ"));
   const performerPanel = f.panel(PERFORMER);
-  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "❇️ Подтвердить получение");
+  const accept = performerPanel.reply_markup.inline_keyboard.flat().find(({ text }) => text === "Подтвердить получение");
   assert.ok(accept);
-  assert.equal(accept.style, "success");
+  assert.equal(accept.style, "danger");
   assert.equal(accept.disabled, undefined);
   f.rejectOnce("editMessageReplyMarkup", (request) => request.chat_id === PERFORMER,
     { code: 429, parameters: { retry_after: 2 } });
@@ -952,7 +952,7 @@ test("a performer or owner ordering as a client gets no acknowledgement notifica
     const order = await f.store.application(id);
     const accept = f.calls.filter(({ chat_id }) => chat_id === roles.performer)
       .flatMap((call) => call.reply_markup?.inline_keyboard?.flat() ?? [])
-      .find(({ text }) => text === "❇️ Подтвердить получение");
+      .find(({ text }) => text === "Подтвердить получение");
     assert.ok(accept);
     await f.bot.callback({
       id: "staff-accept", from: { id: roles.performer }, data: accept.callback_data,
@@ -3045,7 +3045,7 @@ test("final summaries retain the role-specific text, button order and acceptance
   ];
   for (const [chatId, contact, action] of [
     [CLIENT, "Чат с исполнителем", "✨ Новый заказ"],
-    [PERFORMER, "Чат с клиентом", "❇️ Подтвердить получение"],
+    [PERFORMER, "Чат с клиентом", "Подтвердить получение"],
     [OWNER, "Открыть чат с клиентом", null],
   ]) {
     const sent = f.calls.find((call) => isOrderSummary(call, chatId, id));
@@ -3055,7 +3055,7 @@ test("final summaries retain the role-specific text, button order and acceptance
       `<b>Новая заявка №${id}</b>`, "", ...fields, "", `Чтобы открыть личный чат, нажмите «${contact}» под этой сводкой.`,
     ].join("\n"));
     const expectedRows = [[{ text: `💬 ${contact}`, style: "danger" }]];
-    if (action) expectedRows.push([{ text: action, style: chatId === PERFORMER ? "success" : "danger" }]);
+    if (action) expectedRows.push([{ text: action, style: "danger" }]);
     assert.deepEqual(sent.reply_markup.inline_keyboard.map((row) => row.map(({ text, style }) => ({ text, style }))), expectedRows);
   }
   const start = f.calls.length;
