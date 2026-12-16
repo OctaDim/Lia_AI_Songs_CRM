@@ -201,8 +201,8 @@ function calendarPage(draft, now) {
     ? button("", "◀", `month:${prevYear}:${prevMonth}`) : blank;
   const next = nextYear <= 9999 ? button("", "▶", `month:${nextYear}:${nextMonth}`) : blank;
   const monthHeading = [previous, button(MONTHS[month - 1], "📅", "months"), next];
-  const weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-    .map((day, i) => button(day, i >= 5 ? "•" : "·", "noop", i >= 5 ? "danger" : "primary"));
+  const weekdays = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
+    .map((day, i) => button("", day, "noop", i >= 5 ? "danger" : "primary"));
   const offset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
   const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const cells = range(0, Math.ceil((offset + days) / 7) * 7).map((i) => {
@@ -386,7 +386,7 @@ export function render(application, now, { reviewHeading = REVIEW_HEADING } = {}
       `🎬 Видео — ${videos}`,
       `📦 Всего — ${total}`,
     ].join("\n");
-    if (draft.files.length) rows.push([button("Убрать материалы", "🗑", "clear")]);
+    if (draft.files.length > 0) rows.push([button("Убрать файлы", "🗑", "clear")]);
     else rows.push([button("Пропустить", "⏭️", "files:skip", BUTTON_ACCENT)]);
   } else if (step === "date") {
     [text, rows] = calendarPage(draft, now);
@@ -396,7 +396,7 @@ export function render(application, now, { reviewHeading = REVIEW_HEADING } = {}
   }
   const back = button("Вернуться", "↩", "back");
   let navigation = [back];
-  if (Object.hasOwn(TEXT_FIELDS, step) || step === "files") {
+  if (Object.hasOwn(TEXT_FIELDS, step) || (step === "files" && draft.files.length > 0)) {
     navigation.push(button("Дальше", "➡", "next"));
   }
   if (step === "review") navigation = [back, button("Отправить заявку", "📨", "submit", BUTTON_ACCENT)];
