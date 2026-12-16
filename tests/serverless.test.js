@@ -1535,8 +1535,10 @@ test("a full review preserves bold answers and its working summary keeps the ill
     "Мультфильм + песня, 2–2,5 мин",
     "19.12.2026",
   ]);
-  assert.match(review.text, /💰 Цена — 150 BYN\n💳 Предоплата — 75 BYN\n💱 Валюта — BYN/);
-  assert.equal(review.text.split("\n┄┄┄┄┄┄┄┄\n").length, 4);
+  assert.ok(review.text.includes([
+    "⏱️ Заказ — обычный", "", "💰 Цена — 150 BYN", "💳 Предоплата — 75 BYN", "💱 Валюта — BYN", "", "🎉 Повод — ",
+  ].join("\n")));
+  assert.match(review.text, /👤 Для кого — [^\n]+\n\n📝 История — /);
   assert.ok(boldValues(review).includes(story));
   assert.ok(review.text.includes(`📝 История — ${story}\n\n🎵 Пожелания — `));
   const image = f.calls.find((m) => m.chat_id === CLIENT && m.photo === "summary-file");
@@ -1558,7 +1560,7 @@ test("a full review preserves bold answers and its working summary keeps the ill
   const { summary_id, id } = await f.store.latest(CLIENT);
   const sent = f.calls.findLast((m) => m.chat_id === OWNER && m.method === "sendRichMessage");
   assert.ok(sent.rich_message.html.length > 1024);
-  assert.equal(sent.rich_message.html.split("<br>┄┄┄┄┄┄┄┄<br>").length, 5);
+  assert.equal(sent.rich_message.html.match(/<\/b><br><br>(?:🎁 Услуга|💰 Цена|🎉 Повод|📝 История) — /g)?.length, 4);
   assert.ok(sent.rich_message.html.includes(`<b>🎶 &lt;история&gt; ${"я".repeat(1350)}</b>`));
   assert.deepEqual(sent.rich_message.media.map(({ media }) => media.media), ["summary-file"]);
   assert.equal(sent.reply_markup.inline_keyboard[0][0].url, "https://t.me/client_example");
@@ -1586,9 +1588,9 @@ test("the review uses the low illustration and a single caption with the heading
   assert.equal(review.caption, [
     "👉 Обязательно проверьте заявку перед отправкой", "",
     "🎁 Услуга — Песня + видео с одной фотографией", "📅 Срок создания песни — 25.12.2026", "⏱️ Заказ — обычный", "",
-    "┄┄┄┄┄┄┄┄", "", "💰 Цена — 95 BYN", "💳 Предоплата — 47,5 BYN", "💱 Валюта — BYN", "",
-    "┄┄┄┄┄┄┄┄", "", "🎉 Повод — 23 Февраля", "👤 Для кого — Просто так", "",
-    "┄┄┄┄┄┄┄┄", "", `📝 История — ${story}`, "", "🎵 Пожелания — Рок", "📎 Материалы — 1", "",
+    "💰 Цена — 95 BYN", "💳 Предоплата — 47,5 BYN", "💱 Валюта — BYN", "",
+    "🎉 Повод — 23 Февраля", "👤 Для кого — Просто так", "",
+    `📝 История — ${story}`, "", "🎵 Пожелания — Рок", "📎 Материалы — 1", "",
     "Анкета принята. Отправьте анкету исполнителю. Исполнитель подтвердит, сможет ли он выполнить работу к указанному сроку.",
   ].join("\n"));
   assert.deepEqual(review.caption_entities.map(({ type, offset, length }) => {
@@ -2945,9 +2947,9 @@ test("the welcome, options, calendar and review retain the exact texts and butto
   labels([
     "👉 Обязательно проверьте заявку перед отправкой", "",
     "🎁 Услуга — Мультфильм + песня, 1,5–2 мин", "📅 Срок создания песни — 25.12.2026", "⏱️ Заказ — обычный",
-    "", "┄┄┄┄┄┄┄┄", "", "💰 Цена — 3400 ₽", "💳 Предоплата — 1700 ₽", "💱 Валюта — ₽",
-    "", "┄┄┄┄┄┄┄┄", "", "🎉 Повод — Просто так", "👤 Для кого — Просто так",
-    "", "┄┄┄┄┄┄┄┄", "", "📝 История — Просто так", "", "🎵 Пожелания — не указаны", "📎 Материалы — 0",
+    "", "💰 Цена — 3400 ₽", "💳 Предоплата — 1700 ₽", "💱 Валюта — ₽",
+    "", "🎉 Повод — Просто так", "👤 Для кого — Просто так",
+    "", "📝 История — Просто так", "", "🎵 Пожелания — не указаны", "📎 Материалы — 0",
     "", "Анкета принята. Отправьте анкету исполнителю. Исполнитель подтвердит, сможет ли он выполнить работу к указанному сроку.",
   ].join("\n"), [["↩ Вернуться", "📨 Отправить заявку"], home]);
   assert.equal(f.panel().photo, "summary-file");
@@ -3038,9 +3040,9 @@ test("final summaries retain the role-specific text, button order and acceptance
   await f.drain();
   const shared = [
     "🎁 Услуга — <b>Отдельный ролик из фото</b>", "📅 Срок создания песни — <b>25.12.2026</b>", "⏱️ Заказ — <b>обычный</b>",
-    "", "┄┄┄┄┄┄┄┄", "", "💰 Цена — <b>По согласованию</b>", "💳 Предоплата — <b>50% после согласования стоимости</b>",
-    "💱 Валюта — <b>BYN</b>", "", "┄┄┄┄┄┄┄┄", "", "🎉 Повод — <b>День рождения</b>", "👤 Для кого — <b>Для мамы Анны</b>",
-    "", "┄┄┄┄┄┄┄┄", "", "📝 История — <b>История о путешествии</b>", "", "🎵 Пожелания — <b>не указаны</b>",
+    "", "💰 Цена — <b>По согласованию</b>", "💳 Предоплата — <b>50% после согласования стоимости</b>",
+    "💱 Валюта — <b>BYN</b>", "", "🎉 Повод — <b>День рождения</b>", "👤 Для кого — <b>Для мамы Анны</b>",
+    "", "📝 История — <b>История о путешествии</b>", "", "🎵 Пожелания — <b>не указаны</b>",
     "📎 Материалы — <b>0</b>", "", "Условия приняты. Исполнитель подтвердит, сможет ли выполнить работу к указанному сроку.",
   ];
   for (const [chatId, contact, action] of [
@@ -3049,7 +3051,7 @@ test("final summaries retain the role-specific text, button order and acceptance
     [OWNER, "Открыть чат с клиентом", null],
   ]) {
     const sent = f.calls.find((call) => isOrderSummary(call, chatId, id));
-    const fields = chatId === CLIENT ? shared : [`👤 Клиент — <b>Клиент (ID ${CLIENT})</b>`, "", "┄┄┄┄┄┄┄┄", "", ...shared];
+    const fields = chatId === CLIENT ? shared : [`👤 Клиент — <b>Клиент (ID ${CLIENT})</b>`, "", ...shared];
     assert.equal(sent.photo, "summary-file");
     assert.equal(sent.caption, [
       `<b>Новая заявка №${id}</b>`, "", ...fields, "", `Чтобы открыть личный чат, нажмите «${contact}» под этой сводкой.`,
