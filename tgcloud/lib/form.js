@@ -180,6 +180,7 @@ function calendarPage(draft, now) {
   const selected = draft.answers.date;
   let text = "К какой дате нужна готовая работа?";
   if (selected) text += `\nВыбрано — ${displayDate(selected)}`;
+  // Telegram drops buttons with empty text. U+2800 renders as a blank cell.
   const blank = button("", "\u2800");
   const yearHeading = [
     year > now.year ? button("", "◀", `year:${year - 1}`) : blank,
@@ -189,7 +190,7 @@ function calendarPage(draft, now) {
   if (draft.calendarMode === "months") {
     const months = MONTHS.map((label, i) => {
       const number = i + 1;
-      if (!monthHasAvailableDates(year, number, now.day)) return button(label, "×");
+      if (!monthHasAvailableDates(year, number, now.day)) return blank;
       return button(label, number === month ? "✅" : "●", `month:${year}:${number}`);
     });
     return [text + "\nВыберите месяц.", [yearHeading, ...rowsOf(months, 3)]];
@@ -208,13 +209,11 @@ function calendarPage(draft, now) {
   const cells = range(0, Math.ceil((offset + days) / 7) * 7).map((i) => {
     const day = i - offset + 1;
     const style = i % 7 >= 5 ? "danger" : "primary";
-    // Telegram drops buttons with empty text. U+2800 renders as a blank cell.
-    if (day < 1 || day > days) return button("", "\u2800", "noop", style);
-    const iso = isoDate(year, month, day);
-    if (iso <= now.day) return button(String(day), "×", "noop", style);
+    const iso = day >= 1 && day <= days ? isoDate(year, month, day) : null;
+    if (!iso || iso <= now.day) return button("", "\u2800", "noop", style);
     const action = `date:${iso}`;
     if (iso === selected || draft.pending?.action === action) return button(String(day), "✅", action, "success");
-    return button(String(day), "●", action, style);
+    return button("", String(day), action, style);
   });
   return [text + "\nМеняйте месяц и год стрелками или нажмите на месяц для выбора из списка.",
     [yearHeading, monthHeading, weekdays, ...rowsOf(cells, 7)]];

@@ -4,10 +4,22 @@ import { clientProfile, positiveId, validateDraft } from "./validation.js";
 
 const CURRENT_APPLICATION = `id = (SELECT max(recent.id) FROM applications AS recent
   WHERE recent.client_id = applications.client_id)`;
+const CHOICE_READY_AT = `COALESCE(json_extract(data, '$.pending.readyAt'), json_extract(data, '$.reviewRetry.readyAt'))`;
 const RECEIPT_READY = `(json_extract(data, '$.receipt.summaryMessageId') IS NULL
   OR json_type(data, '$.acceptance') = 'object')`;
+const CLIENT_SUMMARY_COMPLETE = `(json_extract(data, '$.receipt') IS NULL
+  OR json_extract(data, '$.receipt.summaryMessageId') IS NOT NULL)`;
+const PERFORMER_RECIPIENT = `json_extract(data, '$.performerSummary.recipientId')`;
+const OWNER_RECIPIENT = `COALESCE(json_extract(data, '$.ownerRecipientId'), :owner)`;
+// Gate both the recovery scan and the lease claim, including jobs queued before their predecessor.
 const PERFORMER_READY = `(json_extract(data, '$.performerSummary.dueAt') <= :now
-  OR (json_extract(data, '$.performerSummary.dueAt') IS NULL AND json_extract(data, '$.acceptance.markupPending') = 1))`;
+  OR (json_extract(data, '$.performerSummary.dueAt') IS NULL AND json_extract(data, '$.acceptance.markupPending') = 1))
+  AND (${PERFORMER_RECIPIENT} IS NOT client_id OR ${CLIENT_SUMMARY_COMPLETE})`;
+const OWNER_READY = `(${OWNER_RECIPIENT} IS NOT client_id OR ${CLIENT_SUMMARY_COMPLETE})
+  AND (${OWNER_RECIPIENT} IS NOT ${PERFORMER_RECIPIENT}
+    OR json_extract(data, '$.performerSummary.messageId') IS NOT NULL
+    OR (json_extract(data, '$.performerSummary.dueAt') IS NULL
+      AND COALESCE(json_extract(data, '$.performerSummary.sendState'), '') NOT IN ('sending', 'uncertain')))`;
 const DELIVERY_LEASES = {
   owner: { lease: "lease_until", state: "$.ownerSendState" },
   performer: { lease: "json_extract(data, '$.performerSummary.leaseUntil')", state: "$.performerSummary.sendState" },
@@ -76,9 +88,9 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
     async dueChoices(now) {
       return db.all(
         `SELECT id FROM applications
-         WHERE client IS NULL AND json_extract(data, '$.pending.readyAt') <= :now
+         WHERE client IS NULL AND ${CHOICE_READY_AT} <= :now
          AND ${CURRENT_APPLICATION}
-         ORDER BY json_extract(data, '$.pending.readyAt'), id LIMIT 3`, { ":now": now },
+         ORDER BY ${CHOICE_READY_AT}, id LIMIT 3`, { ":now": now },
       );
     },
 
@@ -135,7 +147,7 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
                                      '$.reviewImageId', :review_image, '$.reviewImageVersion', :review_version,
                                      '$.displayedTextId', :text_id, '$.clipHintPanel', :clip_hint,
                                      '$.displayedFilesVersion', :files_version),
-                            '$.occasionKeyboard', '$.startMessageId', '$.submittedTextIds')
+                            '$.occasionKeyboard', '$.startMessageId', '$.submittedTextIds', '$.reviewRetry')
          WHERE id = :id AND panel_id IS :old AND version = :version AND ${CURRENT_APPLICATION}`,
         {
           ":panel": messageId, ":id": row.id, ":old": row.panel_id, ":version": row.version,
@@ -168,11 +180,11 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
       );
     },
 
-    async due(now) {
+    async due(now, owner = null) {
       return db.all(
         `SELECT id FROM applications WHERE due_at <= :now AND lease_until <= :now
-         AND ${available(DELIVERY_LEASES.owner.state)}
-         ORDER BY due_at, id LIMIT 3`, { ":now": now },
+         AND ${OWNER_READY} AND ${available(DELIVERY_LEASES.owner.state)}
+         ORDER BY due_at, id LIMIT 3`, { ":now": now, ":owner": owner },
       );
     },
 
@@ -210,11 +222,12 @@ export function createStore(db, clock = Date.now, materialsEnabled = MATERIALS_S
       return result.rowsAffected === 1;
     },
 
-    async claim(id, now) {
+    async claim(id, now, owner = null) {
       const result = await db.run(
         `UPDATE applications SET lease_until = :lease
-         WHERE id = :id AND due_at <= :now AND lease_until <= :now AND ${available(DELIVERY_LEASES.owner.state)}`,
-        { ":id": id, ":lease": now + 120, ":now": now },
+         WHERE id = :id AND due_at <= :now AND lease_until <= :now
+         AND ${OWNER_READY} AND ${available(DELIVERY_LEASES.owner.state)}`,
+        { ":id": id, ":lease": now + 120, ":now": now, ":owner": owner },
       );
       if (result.rowsAffected !== 1) return null;
       return unpack(await db.get("SELECT * FROM applications WHERE id = :id AND lease_until = :lease",

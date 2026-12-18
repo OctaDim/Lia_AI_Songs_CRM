@@ -83,7 +83,10 @@ test("Serverless loads deployment modules and invokes both handlers and the sche
   }
   const load = (name) => modules.get(path.join(root, name)).namespace.default;
   const message = { chat: { id: 42, type: "private" }, message_id: 7, text: "/start" };
-  await assert.rejects(load("handlers/message.js")(message), /не настроены получатели/);
+  for (const incomplete of [null, { owner: 111 }, { performer: 222 }]) {
+    roles = incomplete;
+    await assert.rejects(load("handlers/message.js")(message), /не настроены получатели/);
+  }
   assert.equal(sent.length, 0);
   roles = { owner: 111, performer: 222 };
   await load("handlers/message.js")(message);
