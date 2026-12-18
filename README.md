@@ -10,6 +10,8 @@ Run `npm start` from the repository root. The local adapter starts polling after
 
 Verify local behavior with `npm test`. The suite uses temporary SQLite databases and a substitute for the Telegram API. It exercises the real JavaScript handlers, queue transitions, attachment limits, and authorization checks. The tests do not require a Bot API token.
 
+For every bot change, use the [2026-12-17-lia-songs-bot-regression-map.md](harness/project/docs/2026-12-17-lia-songs-bot-regression-map.md) to check the changed behavior and related scenarios before running the full `npm test` suite.
+
 ## Live acceptance through the Bot API
 
 Configure the owner and performer IDs for two distinct test recipients. Save the separate test bot's token in the ignored file `data/test-bot.token`, readable only by its owner. Once both recipients and two separate client accounts have opened that bot, start the local adapter with its own database.

@@ -594,6 +594,31 @@ test("client review and final summary keep the shared banner when Telegram rejec
   }
 });
 
+test("a rejected review photo leaves the date and submit controls visible as text", async (t) => {
+  for (const longReview of [false, true]) {
+    const f = fixture(t, { materialsEnabled: false });
+    await f.begin("mp3");
+    if (longReview) {
+      const row = await f.store.latest(CLIENT);
+      assert.ok(await f.store.save(row, { ...row.data, answers: { ...row.data.answers, story: "я".repeat(1300) } }));
+    }
+    const rejectBanner = () => f.rejectOnce("sendPhoto",
+      (request) => request.chat_id === CLIENT && request.photo === "summary-file",
+      { code: 400, description: "Bad Request: IMAGE_PROCESS_FAILED" });
+    rejectBanner();
+    if (!longReview) rejectBanner();
+    await f.press("date:2026-12-25");
+    const { data } = await f.store.latest(CLIENT);
+    assert.equal(data.step, "review");
+    assert.equal(data.answers.date, "2026-12-25");
+    assert.equal(data.reviewImageId ?? null, null);
+    assert.match(f.panel().text, /Обязательно проверьте заявку/);
+    assert.match(f.panel().text, /25\.12\.2026/);
+    await f.press("submit");
+    assert.equal((await f.store.latest(CLIENT)).data.step, "sent");
+  }
+});
+
 test("a pending legacy order finishes delivery against the already posted summary", async (t) => {
   const f = fixture(t);
   const id = await submitWithMaterials(f, documents(1));
@@ -826,10 +851,48 @@ test("two simultaneous clients keep independent working packages and private sum
   }
   const before = f.calls.length;
   const firstSummary = f.panel(CLIENT).message_id;
-  await f.bot.callback({ id: "foreign", from: { id: second }, data: `new-order:${firstOrder}`,
-    message: { message_id: firstSummary, chat: { type: "private", id: second } } });
+  for (const action of ["new-order", "relay", "accept"]) {
+    await f.bot.callback({ id: `foreign-${action}`, from: { id: second }, data: `${action}:${firstOrder}`,
+      message: { message_id: firstSummary, chat: { type: "private", id: second } } });
+  }
   assert.equal((await f.store.latest(second)).id, secondOrder);
+  assert.deepEqual(f.calls.slice(before).map(({ method }) => method),
+    ["answerCallbackQuery", "answerCallbackQuery", "answerCallbackQuery"]);
+});
+
+test("new clients and configured staff each start a private form in their own chat", async (t) => {
+  const f = fixture(t);
+  const first = 48211;
+  const second = 58731;
+  const chats = [first, second, OWNER, PERFORMER];
+  await Promise.all(chats.map((chat) => f.bot.message(f.input({ text: "/start entry" }, chat))));
+  const opened = await Promise.all(chats.map((chat) => f.store.latest(chat)));
+  assert.equal(new Set(opened.map((row) => row.id)).size, chats.length);
+  for (const [index, chat] of chats.entries()) {
+    assert.equal(opened[index].client_id, chat);
+    assert.equal(opened[index].data.step, "terms");
+    assert.equal(f.panel(chat).photo, "welcome-file");
+  }
+
+  await f.press("next", undefined, first);
+  const firstDraft = await f.store.latest(first);
+  const foreign = f.callback("option:mp3", undefined, first);
+  const before = f.calls.length;
+  await f.bot.callback({ ...foreign, from: { id: second },
+    message: { message_id: foreign.message.message_id, chat: { id: second, type: "private" } } });
   assert.deepEqual(f.calls.slice(before).map(({ method }) => method), ["answerCallbackQuery"]);
+  assert.deepEqual(await f.store.latest(first), firstDraft);
+  assert.deepEqual(await f.store.latest(second), opened[1]);
+
+  await f.press("next", undefined, second);
+  await f.bot.message(f.input({ text: "/start@lia_ai_songs_bot" }, second));
+  const reset = await f.store.latest(second);
+  assert.notEqual(reset.id, opened[1].id);
+  assert.deepEqual(reset.data.answers, {});
+  assert.equal(f.panel(second).photo, "welcome-file");
+  assert.deepEqual(await f.store.latest(first), firstDraft);
+  assert.deepEqual(await f.store.latest(OWNER), opened[2]);
+  assert.deepEqual(await f.store.latest(PERFORMER), opened[3]);
 });
 
 test("file IDs and available original bytes survive packaging across size limits", async (t) => {
@@ -939,31 +1002,92 @@ test("a client is notified once only after the assigned performer acknowledges t
   assert.equal((await f.store.application(id)).data.acceptance.performerId, PERFORMER);
 });
 
-test("a performer or owner ordering as a client gets no acknowledgement notification", async (t) => {
-  for (const roles of [{ owner: CLIENT, performer: PERFORMER }, { owner: OWNER, performer: CLIENT }]) {
+test("each chat receives its assigned role summaries in client, performer, owner order", async (t) => {
+  for (const roles of [
+    { owner: OWNER, performer: PERFORMER },
+    { owner: CLIENT, performer: PERFORMER },
+    { owner: OWNER, performer: CLIENT },
+    { owner: PERFORMER, performer: PERFORMER, sharedSummary: true },
+    { owner: CLIENT, performer: CLIENT },
+  ]) {
     const f = fixture(t, { ...roles, materialsEnabled: false });
     await f.begin("mp3");
+    if (roles.owner === PERFORMER && roles.performer === PERFORMER) {
+      const draft = await f.store.latest(CLIENT);
+      assert.ok(await f.store.save(draft, { ...draft.data, files: documents(1) }));
+    }
     await f.press("date:2026-12-25");
-    await f.press("submit");
+    const submit = f.callback("submit");
+    await Promise.all([f.bot.callback(submit), f.bot.callback(submit)]);
     const { id } = await f.store.latest(CLIENT);
-    await f.drain();
+    await f.drainReceipts();
     await f.drainPerformer();
-    await f.drainReceipts();
-    const order = await f.store.application(id);
-    const accept = f.calls.filter(({ chat_id }) => chat_id === roles.performer)
-      .flatMap((call) => call.reply_markup?.inline_keyboard?.flat() ?? [])
-      .find(({ text }) => text === "Подтвердить получение");
-    assert.ok(accept);
-    await f.bot.callback({
-      id: "staff-accept", from: { id: roles.performer }, data: accept.callback_data,
-      message: { chat: { id: roles.performer, type: "private" }, message_id: order.data.performerSummary.messageId },
-    });
-    await f.drainReceipts();
-    const final = await f.store.application(id);
-    assert.ok(final.data.receipt.summaryMessageId);
-    assert.equal(final.data.receipt.confirmationMessageId, undefined);
-    assert.equal(f.calls.filter((call) => call.chat_id === CLIENT && /^Исполнитель получил заявку/.test(call.text ?? "")).length, 0);
+    await f.drain();
+    const formats = [
+      [CLIENT, ["💬 Чат с исполнителем", "✨ Новый заказ"]],
+      [roles.performer, ["💬 Чат с клиентом", "Подтвердить получение"]],
+    ];
+    if (!roles.sharedSummary) formats.push([roles.owner, ["💬 Открыть чат с клиентом"]]);
+    for (const chatId of new Set(formats.map(([id]) => id))) {
+      const summaries = f.calls.filter((call) => isOrderSummary(call, chatId, id));
+      assert.deepEqual(summaries.map((call) => call.reply_markup.inline_keyboard.flat().map(({ text }) => text)),
+        formats.filter(([recipient]) => recipient === chatId).map(([, buttons]) => buttons));
+      for (const summary of summaries) {
+        assert.equal(summary.photo, "summary-file");
+        assert.equal(summary.show_caption_above_media, false);
+      }
+    }
+    if (roles.owner === PERFORMER && roles.performer === PERFORMER) {
+      const working = f.calls.filter((call) => call.chat_id === PERFORMER && (isMaterialPackage(call) || isOrderSummary(call, PERFORMER, id)));
+      assert.deepEqual(working.map((call) => Boolean(isMaterialPackage(call))), [true, false]);
+    }
+    if (CLIENT === roles.owner || CLIENT === roles.performer) {
+      await f.acknowledge(id, roles.performer);
+      await f.drainReceipts();
+      assert.equal((await f.store.application(id)).data.receipt.confirmationMessageId, undefined);
+    }
   }
+});
+
+test("a shared chat waits for each summary while retries and restarts recover the next role", async (t) => {
+  const f = fixture(t, { owner: CLIENT, performer: CLIENT, materialsEnabled: false });
+  await f.begin("mp3");
+  await f.press("date:2026-12-25");
+  await f.press("submit");
+  const { id } = await f.store.latest(CLIENT);
+  f.rejectOnce("sendPhoto", (request) => isOrderSummary(request, CLIENT, id),
+    { code: 429, parameters: { retry_after: 15 } });
+  await f.bot.deliverReceipt({ id });
+  const start = f.calls.length;
+  await Promise.all([f.bot.deliverOrder({ id }), f.bot.deliverPerformerSummary({ id })]);
+  assert.equal(f.calls.length, start);
+  f.receiptJobs.length = 0;
+  f.restart();
+  await f.bot.deliverPendingOrders();
+  await f.bot.deliverPendingPerformerSummaries();
+  assert.equal(f.queued.length, 0);
+  assert.equal(f.performerJobs.length, 0);
+  f.advance(15);
+  await f.bot.deliverPendingReceipts();
+  await f.drainReceipts();
+  await f.bot.deliverOrder({ id });
+  f.performerJobs.length = 0;
+  f.restart();
+  await f.bot.deliverPendingPerformerSummaries();
+  await f.drainPerformer();
+  f.queued.length = 0;
+  f.restart();
+  await f.bot.deliverPendingOrders();
+  await f.drain();
+  await Promise.all([f.bot.deliverReceipt({ id }), f.bot.deliverPerformerSummary({ id }), f.bot.deliverOrder({ id })]);
+  const saved = await f.store.application(id);
+  const summaries = f.calls.slice(start).filter((call) => isOrderSummary(call, CLIENT, id));
+  assert.deepEqual(summaries.map((call) => call.reply_markup.inline_keyboard[0][0].text),
+    ["💬 Чат с исполнителем", "💬 Чат с клиентом", "💬 Открыть чат с клиентом"]);
+  assert.ok(saved.data.receipt.summaryMessageId < saved.data.performerSummary.messageId);
+  assert.ok(saved.data.performerSummary.messageId < saved.summary_id);
+  assert.equal(saved.due_at, null);
+  assert.equal(saved.data.performerSummary.dueAt, null);
 });
 
 function fixture(t, { materialsEnabled = true, owner = OWNER, performer = PERFORMER } = {}) {
@@ -1217,19 +1341,26 @@ test("calendar and prices survive restarts and concurrent submission", async (t)
     assert.equal(cell.text, "\u2800");
     assert.match(cell.callback_data, /\|noop$/);
   }
-  const calendar = calendarRows.flat();
-  for (const label of ["● 15", "× 14"]) {
-    assert.equal(calendar.find((b) => b.text === label)?.style, "primary");
+  // December 2026 starts on Tuesday, so the day number is also the cell index.
+  const days = calendarRows.slice(3, -2).flat();
+  for (let day = 1; day <= 14; day++) {
+    assert.equal(days[day].text, "\u2800");
+    assert.equal(days[day].style, calendarRows[2][day % 7].style);
+    assert.match(days[day].callback_data, /\|noop$/);
   }
-  for (const label of ["● 19", "● 20", "× 13"]) {
-    assert.equal(calendar.find((b) => b.text === label)?.style, "danger");
+  for (let day = 15; day <= 31; day++) {
+    assert.equal(days[day].text, String(day));
+    assert.ok(days[day].callback_data.endsWith(`|date:2026-12-${day}`));
   }
-  for (const day of [13, 14]) {
-    const button = calendar.find((b) => b.text === `× ${day}`);
-    assert.match(button.callback_data, /\|noop$/);
-  }
+  assert.equal(days[15].style, "primary");
+  assert.deepEqual(days.slice(19, 21).map((b) => b.style), ["danger", "danger"]);
+  const beforeTap = await f.store.latest(CLIENT);
+  await f.bot.callback({ ...f.callback("noop"), data: days[14].callback_data });
+  assert.deepEqual(await f.store.latest(CLIENT), beforeTap);
+  assert.deepEqual(f.panel().reply_markup.inline_keyboard, calendarRows);
   await f.press("month:2027:1");
   assert.deepEqual(f.panel().reply_markup.inline_keyboard[0].map((b) => b.text), ["◀", "📆 2027", "▶"]);
+  assert.deepEqual(f.panel().reply_markup.inline_keyboard[3].slice(-3).map((b) => b.text), ["1", "2", "3"]);
   await f.press("year:2026");
   assert.deepEqual((await f.store.latest(CLIENT)).data.dateView, [2026, 12]);
   await f.press("year:2027");
@@ -1337,12 +1468,16 @@ test("month picker shows bookable months like days and rejects a month when its 
   assert.ok(rows[0].every((b) => b.style === undefined));
   const months = rows.slice(1, 5).flat();
   for (const month of months.slice(0, 11)) {
-    assert.match(month.text, /^× /);
+    assert.equal(month.text, "\u2800");
     assert.match(month.callback_data, /\|noop$/);
     assert.equal(month.style, undefined);
   }
   assert.equal(months[11].text, "✅ Декабрь");
   assert.equal(months[11].style, undefined);
+  const beforeTap = await f.store.latest(CLIENT);
+  await f.bot.callback({ ...f.callback("noop"), data: months[10].callback_data });
+  assert.deepEqual(await f.store.latest(CLIENT), beforeTap);
+  assert.deepEqual(f.panel().reply_markup.inline_keyboard, rows);
   const december = f.callback("month:2026:12");
   f.advance(17 * 86400);
   await f.bot.callback(december);
@@ -1350,10 +1485,12 @@ test("month picker shows bookable months like days and rejects a month when its 
   await f.press("days");
   await f.press("months");
   const expiredDecember = f.panel().reply_markup.inline_keyboard[4][2];
-  assert.equal(expiredDecember.text, "× Декабрь");
+  assert.equal(expiredDecember.text, "\u2800");
+  assert.equal(expiredDecember.style, undefined);
   assert.match(expiredDecember.callback_data, /\|noop$/);
 
   await f.press("year:2027");
+  assert.equal(f.panel().reply_markup.inline_keyboard[1][0].text, "● Январь");
   await f.bot.callback(f.callback("month:2027:1"));
   assert.equal(f.choiceJobs.length, 0);
   assert.equal((await f.store.latest(CLIENT)).data.calendarMode, "days");
@@ -1444,7 +1581,9 @@ test("a deadline that becomes today in Minsk is rejected at submission", async (
   assert.match(f.calls.at(-1).text, /Сегодня и прошедшие даты недоступны/);
   assert.equal(f.queued.length, 0);
   await f.press("back");
-  const today = f.panel().reply_markup.inline_keyboard.flat().find((b) => b.text === "× 15");
+  const today = f.panel().reply_markup.inline_keyboard[5][1]; // Tuesday, December 15
+  assert.equal(today.text, "\u2800");
+  assert.equal(today.style, "primary");
   assert.match(today.callback_data, /\|noop$/);
   await f.press("date:2026-12-16");
   assert.match(f.panel().text, /Срок создания песни — 16\.12\.2026\n/);
@@ -1685,27 +1824,25 @@ test("the performer receives a separate client summary once their Telegram chat 
   assert.deepEqual(messages.map((call) => [call.from_chat_id, call.chat_id]), [[CLIENT, PERFORMER], [PERFORMER, CLIENT]]);
 });
 
-test("an owner ordering as a client receives their summary without an owner copy", async (t) => {
+test("an owner ordering as a client gets the client summary before the owner copy", async (t) => {
   const f = fixture(t, { owner: CLIENT, materialsEnabled: false });
   await f.begin("mp3");
   await f.press("date:2026-12-28");
   const start = f.calls.length;
   await f.press("submit");
   const order = await f.store.latest(CLIENT);
-  assert.equal(order.due_at, null);
   assert.equal(f.queued.length, 0);
-  // An owner-copy task scheduled before the fix must also finish without sending a message.
-  await f.store.save(order, order.data, { client: order.client, now: Math.floor(f.timestamp()) });
-  await f.bot.deliverPendingOrders();
-  await f.drain();
-  assert.equal((await f.store.application(order.id)).due_at, null);
+  await f.bot.deliverOrder({ id: order.id });
+  assert.equal(f.calls.slice(start).filter((call) => isOrderSummary(call, CLIENT, order.id)).length, 0);
   await f.bot.deliverPerformerSummary(f.performerJobs.shift().input);
   await f.drainReceipts();
+  await f.drain();
   const sent = f.calls.slice(start).filter((m) => ["sendMessage", "sendPhoto", "sendRichMessage"].includes(m.method));
   const client = sent.filter((m) => m.chat_id === CLIENT);
-  assert.deepEqual(client.map((m) => m.method), ["sendPhoto"]);
+  assert.deepEqual(client.map((m) => m.method), ["sendPhoto", "sendPhoto"]);
   assert.equal(client[0].reply_markup.inline_keyboard[0][0].text, "💬 Чат с исполнителем");
   assert.equal(client[0].reply_markup.inline_keyboard[1][0].text, "✨ Новый заказ");
+  assert.equal(client[1].reply_markup.inline_keyboard[0][0].text, "💬 Открыть чат с клиентом");
   const performer = sent.filter((m) => m.chat_id === PERFORMER);
   assert.equal(performer.length, 1);
   assert.equal(performer[0].reply_markup.inline_keyboard[0][0].text, "💬 Чат с клиентом");
@@ -2010,13 +2147,18 @@ test("local queue recovers an already saved order on restart and registers repli
     },
     async getChat() { return { id: CLIENT }; },
     async sendPhoto(params) {
+      shutdown.abort();
       assert.equal(params.chat_id, OWNER);
       assert.match(params.caption, /Новая заявка/);
       assert.equal(params.photo.name, "lia-order-summary.jpg");
       assert.equal(params.photo.type, "image/jpeg");
       assert.ok(params.photo.size > 20_000);
-      shutdown.abort();
+      assert.equal(params.show_caption_above_media, false);
       return { message_id: 501 };
+    },
+    async sendMessage() {
+      shutdown.abort();
+      assert.fail("The summary banner must be sent with the default disabled attachments setting");
     },
   };
   await runLocal({ api, db, shutdown, owner: OWNER, performer: PERFORMER, logger: { info() {}, warn() {} } });
@@ -2382,8 +2524,23 @@ test("disabled uploads are skipped for every service and existing attachments ar
     await f.begin(service, { duration: service === "cartoon" ? "short" : undefined });
     assert.equal((await f.store.latest(CLIENT)).data.step, "date");
     assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
+    const start = f.calls.length;
+    await f.press("date:2026-12-25");
+    assert.equal((await f.store.latest(CLIENT)).data.step, "review");
+    assert.match(f.panel().text, /Обязательно проверьте заявку/);
+    assert.match(f.panel().text, /25\.12\.2026/);
+    assert.ok(f.panel().reply_markup.inline_keyboard.flat().some((button) => button.callback_data.endsWith("|submit")));
+    const photos = f.calls.slice(start).filter((call) => call.method === "sendPhoto");
+    assert.deepEqual(photos.map((call) => call.photo), ["summary-file"]);
+    assert.equal(photos[0].show_caption_above_media, false);
+    await f.press("back");
   }
+  await f.bot.message(f.input({ photo: [{ file_id: "new-photo" }] }));
+  await f.bot.message(f.input({ media_group_id: "new-album", photo: [{ file_id: "album-photo" }] }));
+  assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
+  assert.equal(f.clipUploadJobs.length, 0);
   await f.press("back");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "wishes");
   await f.bot.message(f.input({ text: "Аккустическая гитара" }));
   assert.equal((await f.store.latest(CLIENT)).data.step, "date");
   await f.press("back");
@@ -2398,7 +2555,54 @@ test("disabled uploads are skipped for every service and existing attachments ar
   await f.bot.callback(oldButton);
   assert.match(f.panel().text, /^К какой дате нужна готовая работа/);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, [{ ...files[0], sourceRemoved: true }]);
+  const start = f.calls.length;
+  await f.press("date:2026-12-25");
+  const review = await f.store.latest(CLIENT);
+  assert.equal(review.data.step, "review");
+  assert.equal(review.data.clientMaterials, null);
+  assert.equal(review.data.files[0].fileId, files[0].fileId);
+  assert.ok(await f.store.save(review, { ...review.data,
+    clientMaterials: { dueAt: Math.floor(f.timestamp()), filesSent: 0, messageIds: [] },
+  }));
+  await f.bot.deliverClientMaterials({ id: review.id });
+  const recovered = await f.store.latest(CLIENT);
+  assert.equal(recovered.data.clientMaterials, null);
+  assert.equal(recovered.data.files[0].fileId, files[0].fileId);
+  const outgoing = f.calls.slice(start);
+  assert.ok(outgoing.every((call) => !isMaterialPackage(call)));
+  assert.deepEqual(outgoing.filter((call) => call.method === "sendPhoto").map((call) => call.photo), ["summary-file"]);
   assert.ok(f.calls.every((call) => call.photo !== "clip-hint-file"));
+});
+
+test("a date button from an interrupted review reopens the saved review with uploads disabled", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  const selectedDate = f.callback("date:2026-12-25");
+  await f.bot.callback(selectedDate);
+  const marked = await f.store.latest(CLIENT);
+  assert.equal(marked.data.step, "date");
+  assert.ok(await f.store.save(marked, marked.data.pending.next));
+  f.restart();
+  const start = f.calls.length;
+  await f.bot.callback(selectedDate);
+  assert.match(f.panel().text, /Обязательно проверьте заявку/);
+  assert.match(f.panel().text, /25\.12\.2026/);
+  assert.equal(f.panel().photo, "summary-file");
+  assert.equal(f.panel().show_caption_above_media, false);
+  await f.press("submit");
+  const order = await f.store.latest(CLIENT);
+  assert.equal(order.data.step, "sent");
+  await f.drainReceipts();
+  await f.drainPerformer();
+  await f.drain();
+  for (const chatId of [CLIENT, OWNER, PERFORMER]) {
+    const summaries = f.calls.slice(start).filter((call) => isOrderSummary(call, chatId, order.id));
+    assert.deepEqual(summaries.map((call) => call.method), ["sendPhoto"]);
+    assert.match(summaries[0].caption, /25\.12\.2026/);
+    assert.equal(summaries[0].photo, "summary-file");
+    assert.equal(summaries[0].show_caption_above_media, false);
+    assert.ok(summaries[0].reply_markup.inline_keyboard.flat().length > 0);
+  }
 });
 
 test("an MP3 order opens optional file uploads before the calendar", async (t) => {
@@ -2937,8 +3141,8 @@ test("the welcome, options, calendar and review retain the exact texts and butto
   await f.press("months");
   labels("К какой дате нужна готовая работа?\nВыберите месяц.", [
     ["\u2800", "📆 2026", "▶"],
-    ["× Январь", "× Февраль", "× Март"], ["× Апрель", "× Май", "× Июнь"],
-    ["× Июль", "× Август", "× Сентябрь"], ["× Октябрь", "× Ноябрь", "✅ Декабрь"],
+    ["\u2800", "\u2800", "\u2800"], ["\u2800", "\u2800", "\u2800"],
+    ["\u2800", "\u2800", "\u2800"], ["\u2800", "\u2800", "✅ Декабрь"],
     ["↩ Вернуться к календарю"], home,
   ]);
   await f.press("days");
@@ -3101,4 +3305,260 @@ test("a lost response during upload restoration leaves the counter usable and av
   await f.press("clear");
   assert.match(f.panel().text, /📦 Всего — 0/);
   assert.deepEqual((await f.store.latest(CLIENT)).data.files, []);
+});
+
+test("calendar review recovers automatically after a lost photo response and a restart", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  const calendarId = f.panel().message_id;
+  const start = f.calls.length;
+  f.rejectOnce("sendPhoto", (request) => request.photo === "summary-file", { code: 0 });
+  await f.press("date:2026-12-16");
+  const row = await f.store.latest(CLIENT);
+  assert.equal(row.data.answers.date, "2026-12-16");
+  assert.equal(f.panel().message_id, calendarId);
+  assert.match(f.panel().text, /К какой дате/);
+  assert.equal(f.choiceJobs.length, 1);
+  const retry = f.choiceJobs.shift();
+  assert.equal(retry.options.delay, 5);
+  f.restart();
+  f.advance(4.999);
+  await f.bot.advancePendingChoices();
+  assert.equal(f.choiceJobs.length, 0);
+  f.advance(0.001);
+  await f.bot.advancePendingChoices();
+  assert.equal(f.choiceJobs.length, 1);
+  const { input } = f.choiceJobs.shift();
+  await Promise.all([f.bot.advanceChoice(input), f.bot.advanceChoice(input)]);
+  assert.equal(f.panel().message_id, calendarId);
+  assert.match(f.panel().text, /Обязательно проверьте заявку/);
+  assert.match(f.panel().text, /16\.12\.2026/);
+  assert.match(f.panel().text, /меньше недели/);
+  assert.equal((await f.store.latest(CLIENT)).client, null);
+  assert.equal(f.queued.length, 0);
+  f.advance(180);
+  await f.bot.advancePendingChoices();
+  await f.bot.advanceChoice(retry.input);
+  assert.equal(f.choiceJobs.length, 0);
+  const calls = f.calls.slice(start);
+  assert.equal(calls.filter((call) => call.method === "sendPhoto").length, 1);
+  assert.equal(calls.filter((call) => call.method === "editMessageText").length, 1);
+  f.callback("back");
+  await f.press("submit");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "sent");
+});
+
+test("calendar review survives repeated outages while showing a long answer", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  const row = await f.store.latest(CLIENT);
+  const story = "я".repeat(1300);
+  assert.ok(await f.store.save(row, { ...row.data, answers: { ...row.data.answers, story } }));
+  f.rejectOnce("sendMessage", (request) => request.text.includes(story), { code: 0 });
+  await f.press("date:2026-12-25");
+  for (const error of [{ code: 0 }, { code: 429, parameters: { retry_after: 12 } }]) {
+    const job = f.choiceJobs.shift();
+    f.advance(job.options.delay);
+    f.rejectOnce("editMessageText", (request) => request.text.includes(story), error);
+    await f.bot.advanceChoice(job.input);
+    assert.equal(f.choiceJobs.length, 1);
+    assert.equal(f.choiceJobs[0].options.delay, error.parameters?.retry_after ?? 5);
+  }
+  const retry = f.choiceJobs.shift();
+  f.advance(retry.options.delay);
+  await f.bot.advanceChoice(retry.input);
+  assert.ok(f.panel().text.includes(story));
+  assert.match(f.panel().text, /25\.12\.2026/);
+  f.callback("submit");
+  await f.press("back");
+  assert.equal((await f.store.latest(CLIENT)).data.step, "date");
+  assert.equal(f.choiceJobs.length, 0);
+});
+
+test("calendar review retries cannot replace a new draft", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  f.rejectOnce("sendPhoto", () => true, { code: 0 });
+  await f.press("date:2026-12-25");
+  const retry = f.choiceJobs.shift();
+  await f.bot.message(f.input({ text: "/start" }));
+  const start = f.calls.length;
+  f.advance(180);
+  await f.bot.advancePendingChoices();
+  await f.bot.advanceChoice(retry.input);
+  assert.equal(f.calls.length, start);
+  assert.equal(f.choiceJobs.length, 0);
+  assert.equal((await f.store.latest(CLIENT)).data.step, "terms");
+});
+
+test("calendar review recovery rejects invalid stored deadlines and states", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  const row = await f.store.open(CLIENT);
+  for (const reviewRetry of [{}, { readyAt: "5" }, { readyAt: -1 }, { readyAt: 5, notice: false }]) {
+    await assert.rejects(f.store.save(row, { ...row.data, step: "review", reviewRetry }), /повтора показа/);
+  }
+  await assert.rejects(f.store.save(row, { ...row.data, reviewRetry: { readyAt: 0 } }), /повтора показа/);
+  assert.equal((await f.store.latest(CLIENT)).version, row.version);
+});
+
+test("calendar review recovers after a lost package response and a network outage without resending files", async (t) => {
+  const f = fixture(t);
+  await f.begin("slideshow");
+  await f.bot.message(f.input({ document: { file_id: "original" } }));
+  await f.press("next");
+  f.rejectOnce("sendRichMessage", isMaterialPackage, { code: 0 });
+  f.rejectOnce("sendPhoto", (request) => request.photo === "summary-file", { code: 0 });
+  await f.press("date:2026-12-25");
+  f.restart();
+  f.choiceJobs.length = 0;
+  f.advance(180);
+  await f.bot.advancePendingChoices();
+  await f.bot.advanceChoice(f.choiceJobs.shift().input);
+  await f.bot.deliverPendingClientMaterials();
+  assert.equal(f.clientMaterialJobs.length, 0);
+  assert.equal(f.calls.filter(isMaterialPackage).length, 1);
+  assert.equal((await f.store.latest(CLIENT)).data.clientMaterials.sendState, "uncertain");
+  assert.match(f.panel().text, /Доставка пакета не подтверждена/);
+  assert.match(f.panel().text, /25\.12\.2026/);
+  f.callback("submit");
+});
+
+test("calendar review runs through the local queue after a transport error without a second update", async (t) => {
+  const db = openDatabase(":memory:");
+  const shutdown = new AbortController();
+  const timeout = setTimeout(() => shutdown.abort(), 12_000);
+  t.after(() => { clearTimeout(timeout); db.close(); });
+  const store = createStore(db);
+  const row = await store.open(CLIENT);
+  const { day, year, month } = minskNow(Date.now() + 10 * 86400_000);
+  const answers = { service: "mp3", currency: "BYN", speed: "normal", occasion: "Праздник", recipient: "Мама", story: "Песня" };
+  assert.ok(await store.setPanel(row, 42, null, null));
+  assert.ok(await store.save(row, { ...row.data, step: "date", answers, dateView: [year, month] }));
+  let attempts = 0;
+  let review;
+  const api = {
+    async getMe() { return { username: "fixture_bot" }; },
+    async getWebhookInfo() { return {}; },
+    async getUpdates({ offset }, signal) {
+      if (offset == null) return [{ update_id: 1, callback_query: {
+        id: "day", from: { id: CLIENT }, data: `${row.id}:0|date:${day}`,
+        message: { chat: { id: CLIENT, type: "private" }, message_id: 42 },
+      } }];
+      if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return [];
+    },
+    async answerCallbackQuery() { return true; },
+    async editMessageReplyMarkup() { return { message_id: 42 }; },
+    sendPhoto: telegramApi("111:fixture", async () => {
+      attempts++;
+      throw new TypeError("connection lost");
+    }).sendPhoto,
+    async editMessageText(params) {
+      review = params;
+      shutdown.abort();
+      return { message_id: params.message_id };
+    },
+  };
+  await runLocal({ api, db, shutdown, owner: OWNER, performer: PERFORMER, logger: { info() {}, warn() {} } });
+  assert.equal(attempts, 1);
+  assert.equal(review.message_id, 42);
+  assert.ok(review.text.includes(day.split("-").reverse().join(".")));
+  assert.ok(review.reply_markup.inline_keyboard.flat().some((b) => b.callback_data.endsWith("|submit")));
+  assert.deepEqual(await store.dueChoices(Date.now() + 120_000), []);
+});
+
+test("calendar review remains recoverable when the process loses the panel checkpoint", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  const calendarId = f.panel().message_id;
+  f.rejectDatabaseWriteOnce((sql) => sql.includes("SET panel_id = :panel"));
+  await assert.rejects(f.press("date:2026-12-25"), /fixture database write failure/);
+  f.restart();
+  f.advance(61);
+  await f.bot.advancePendingChoices();
+  assert.equal(f.choiceJobs.length, 1);
+  await f.bot.advanceChoice(f.choiceJobs.shift().input);
+  const row = await f.store.latest(CLIENT);
+  assert.equal(row.panel_id, calendarId);
+  assert.equal(row.data.reviewRetry, undefined);
+  assert.match(f.panel().text, /25\.12\.2026/);
+  f.callback("submit");
+});
+
+test("calendar review does not retry a blocked chat", async (t) => {
+  const f = fixture(t, { materialsEnabled: false });
+  await f.begin("mp3");
+  f.rejectOnce("sendPhoto", () => true, { code: 403 });
+  await assert.rejects(f.press("date:2026-12-25"), (error) => error.code === 403);
+  f.advance(180);
+  await f.bot.advancePendingChoices();
+  assert.equal(f.choiceJobs.length, 0);
+});
+
+test("a shared working chat receives one actionable summary after calendar recovery", async (t) => {
+  const f = fixture(t, { materialsEnabled: false, owner: PERFORMER });
+  await f.begin("mp3");
+  f.rejectOnce("sendPhoto", (request) => request.photo === "summary-file", { code: 0 });
+  await f.press("date:2026-12-25");
+  f.choiceJobs.length = 0;
+  f.restart();
+  f.advance(5);
+  await f.bot.advancePendingChoices();
+  await f.bot.advanceChoice(f.choiceJobs.shift().input);
+  await f.press("submit");
+  const { id } = await f.store.latest(CLIENT);
+  await f.drainReceipts();
+  await f.drainPerformer();
+  const performer = f.panel(PERFORMER);
+  assert.equal(f.queued.length, 0);
+  assert.equal((await f.store.application(id)).due_at, null);
+  f.restart();
+  await f.bot.deliverPendingOrders();
+  await f.bot.deliverOrder({ id });
+  await f.drain();
+  const working = f.calls.filter((call) => isOrderSummary(call, PERFORMER, id));
+  assert.equal(working.length, 1);
+  assert.deepEqual(performer.reply_markup.inline_keyboard.flat().map((b) => b.text),
+    ["💬 Чат с клиентом", "Подтвердить получение"]);
+  const accept = performer.reply_markup.inline_keyboard.flat().find((b) => b.text === "Подтвердить получение");
+  const notices = () => f.calls.filter((call) => call.text?.startsWith("Исполнитель получил заявку №"));
+  const click = (message_id) => f.bot.callback({
+    id: "confirm", from: { id: PERFORMER }, data: accept.callback_data,
+    message: { message_id, chat: { id: PERFORMER, type: "private" } },
+  });
+  await click(performer.message_id + 1);
+  await f.drainReceipts();
+  assert.equal(notices().length, 0);
+  await click(performer.message_id);
+  f.receiptJobs.length = 0;
+  f.restart();
+  await f.bot.deliverPendingReceipts();
+  await f.drainReceipts();
+  await click(performer.message_id);
+  await f.drainReceipts();
+  assert.equal(notices().length, 1);
+  assert.equal(notices()[0].chat_id, CLIENT);
+  assert.match(notices()[0].text, new RegExp(`заявку №${id}\\.`));
+  assert.equal(notices()[0].reply_parameters.message_id, f.panel(CLIENT).message_id);
+});
+
+test("recovery retires a pending owner copy saved before shared working summaries", async (t) => {
+  const f = fixture(t, { owner: PERFORMER, materialsEnabled: false });
+  await f.begin("mp3");
+  await f.press("date:2026-12-25");
+  const draft = await f.store.latest(CLIENT);
+  const data = {
+    ...draft.data, step: "sent", quote: orderQuote(draft.data), ownerRecipientId: PERFORMER,
+    performerSummary: { recipientId: PERFORMER, messageId: 501, dueAt: null },
+  };
+  assert.ok(await f.store.save(draft, data, { client: {}, now: 0 }));
+  assert.equal((await f.store.application(draft.id)).due_at, 0);
+  const start = f.calls.length;
+  f.restart();
+  await f.bot.deliverPendingOrders();
+  await f.drain();
+  const saved = await f.store.application(draft.id);
+  assert.equal(saved.due_at, null);
+  assert.equal(saved.data.performerSummary.messageId, 501);
+  assert.equal(f.calls.length, start);
 });

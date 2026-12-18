@@ -78,6 +78,11 @@ export function validateDraft(value) {
         || !value.dateView.every(positiveId) || value.dateView[1] > 12))) {
     throw new TypeError("Некорректные сохранённые данные анкеты.");
   }
+  const retry = value.reviewRetry;
+  if (retry != null && (value.step !== "review" || value.pending != null || !object(retry)
+      || !nonnegative(retry.readyAt) || !optional(retry.notice, string))) {
+    throw new TypeError("Некорректные данные повтора показа анкеты.");
+  }
   if (value.pending != null) {
     if (!object(value.pending.next) || value.pending.next.pending != null || !nonnegative(value.pending.readyAt)) {
       throw new TypeError("Некорректное сохранённое действие анкеты.");

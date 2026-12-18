@@ -1,6 +1,6 @@
 import { MATERIALS_STEP_ENABLED, OWNER_ID, PERFORMER_ID } from "./config.js";
 import {
-  button, BUTTON_ACCENT, clearFiles, minskNow, move, nextError, OCCASIONS, OPTIONS, orderQuote, render,
+  button, BUTTON_ACCENT, clearFiles, hasMaterialsStep, minskNow, move, nextError, OCCASIONS, OPTIONS, orderQuote, render,
   REVIEW_HEADING, selectDate, summary, TEXT_FIELDS, TEXT_KEYBOARD_HINTS, WISH_STYLES,
 } from "./form.js";
 import { attachment, exceedsMaterialLimits, MATERIAL_LIMIT_TEXT, visibleUploadMessage } from "./materials.js";
@@ -12,6 +12,7 @@ const FILES_LIMIT_WARNING = "⚠️ Файлы не прикреплены. Пр
   + "Возможно прикрепить до 40 фото и документов, до 10 видео, всего - до 50 файлов";
 const ALBUM_LIMIT_WARNING = `⚠️ Пакет не прикреплён. ${MATERIAL_LIMIT_TEXT} Остальные материалы можно отправить исполнителю позже.`;
 const CHOICE_DELAY = 100;
+const REVIEW_LEASE_MS = 60_000;
 const REVIEW_IMAGE_VERSION = 2;
 const PHOTO_CAPTION_LIMIT = 1024;
 const REVIEW_TITLE = `👉 ${REVIEW_HEADING}`;
@@ -170,6 +171,11 @@ export function createBot({
       || order.client_id === (order.data.performerSummary?.recipientId ?? performer);
   }
 
+  function sharesWorkingSummary(clientId, data) {
+    const recipient = data.ownerRecipientId ?? owner;
+    return recipient !== clientId && recipient === data.performerSummary?.recipientId;
+  }
+
   function clientMaterialsUncertain(data) {
     const materials = data.clientMaterials;
     return materials?.sendState === "uncertain"
@@ -186,6 +192,16 @@ export function createBot({
       ...(rows && { reply_markup: { inline_keyboard: rows } }),
       ...(entities && { entities }),
     });
+  }
+
+  async function sendReviewBanner(chatId, caption = {}) {
+    try {
+      const image = await api.sendPhoto({ chat_id: chatId, photo: summaryPhoto(), ...caption });
+      return image.message_id;
+    } catch (error) {
+      if (error.code !== 400) throw error;
+      return null;
+    }
   }
 
   function panelButtons(row, rows) {
@@ -307,9 +323,12 @@ export function createBot({
     }
   }
 
-  async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null, uploadRestore = false } = {}) {
+  async function show(chatId, { fresh = false, notice, applicationId, uploadPanel = null, uploadRestore = false,
+    reviewVersion, textOnly = false } = {}) {
     const row = await store.latest(chatId);
     if (!row || (applicationId != null && row.id !== applicationId)) return;
+    const requiredReviewVersion = row.data.reviewRetry ? row.version : undefined;
+    if (reviewVersion !== requiredReviewVersion) return;
     if (row.data.receipt?.dueAt != null) return;
     const welcome = row.data.step === "terms";
     const startMessageId = row.data.startMessageId ?? null;
@@ -327,7 +346,7 @@ export function createBot({
       && row.data.files.length > 0 && row.data.displayedFilesVersion !== row.version;
     const reviewImageId = row.data.reviewImageId ?? null;
     const review = step === "review";
-    const showReviewImage = review && Boolean(summaryPhoto);
+    const showReviewImage = review && !textOnly && Boolean(summaryPhoto);
     const hadReviewCaption = reviewImageId !== null && reviewImageId === row.panel_id;
     const [prompt, rows, formatting] = render(row, minskNow(clock()), { reviewHeading: "" });
     const prefix = notice ? `${notice}\n\n` : "";
@@ -359,11 +378,10 @@ export function createBot({
     let clipHintPanel = false;
     try {
       if (showReviewImage && !reviewCaption && currentReviewImageId == null) {
-        const image = await api.sendPhoto({
-          chat_id: chatId, photo: summaryPhoto(), caption: REVIEW_TITLE,
+        currentReviewImageId = await sendReviewBanner(chatId, {
+          caption: REVIEW_TITLE,
           caption_entities: [REVIEW_TITLE_BOLD], show_caption_above_media: false,
         });
-        currentReviewImageId = image.message_id;
       }
       if (review && currentReviewImageId == null) {
         text = titlePrefix + text;
@@ -390,7 +408,7 @@ export function createBot({
           edited = /not modified/i.test(error.description);
         }
         if (edited) {
-          if (!reviewCaption && currentReviewImageId == null && reviewImageId !== null
+          if (!reviewCaption && currentReviewImageId == null && (reviewImageId !== null || row.data.reviewRetry)
             && await store.setPanel(row, row.panel_id, replyKeyboard, previousHelper, { clipHintPanel: clipHint })) {
             await discardPrompts(chatId, [reviewImageId]);
           }
@@ -414,11 +432,10 @@ export function createBot({
           if (reviewCaption) currentReviewImageId = panel.message_id;
           clipHintPanel = clipHint;
         } catch (error) {
+          if (error.code !== 400) throw error;
           if (reviewCaption) {
-            if (!summaryCaptionRejected(error)) throw error;
-            const banner = await api.sendPhoto({ chat_id: chatId, photo: summaryPhoto() });
-            currentReviewImageId = banner.message_id;
-          } else if (error.code !== 400) throw error;
+            currentReviewImageId = await sendReviewBanner(chatId);
+          }
           panel = await send(chatId, text, buttons, entities);
         }
       } else {
@@ -638,10 +655,42 @@ export function createBot({
     }
   }
 
+  function pendingReview(notice) {
+    return { readyAt: clock() + REVIEW_LEASE_MS, notice };
+  }
+
+  async function showCalendarReview(row, textOnly = false) {
+    const { id, client_id: chatId, version, data } = row;
+    try {
+      // After an ambiguous send, edit the known calendar instead of sending another photo.
+      await show(chatId, { applicationId: id, reviewVersion: version, notice: data.reviewRetry.notice, textOnly });
+    } catch (error) {
+      // Only an explicit permanent Telegram rejection cancels the saved recovery.
+      if (!Number.isInteger(error.code)) throw error;
+      const current = await store.latest(chatId);
+      if (current?.id !== id || current.version !== version || !current.data.reviewRetry) return;
+      if (error.code !== 0 && error.code !== 429 && error.code < 500) {
+        delete current.data.reviewRetry;
+        await store.save(current, current.data);
+        throw error;
+      }
+      const retryAfter = error.parameters?.retry_after;
+      const delay = positiveId(retryAfter) ? Math.max(5, retryAfter) : 5;
+      current.data.reviewRetry.readyAt = clock() + delay * 1000;
+      if (await store.save(current, current.data)) await queueChoice(id, delay);
+    }
+  }
+
   async function advanceChoice(input) {
     const id = input?.id;
     if (!positiveId(id)) return;
     const row = await store.application(id);
+    if (row?.data.reviewRetry) {
+      if (row.data.reviewRetry.readyAt > clock()) return;
+      row.data.reviewRetry.readyAt = clock() + REVIEW_LEASE_MS;
+      if (!await store.save(row, row.data)) return;
+      return showCalendarReview({ ...row, version: row.version + 1 }, true);
+    }
     const selection = row?.data.pending;
     if (!selection) return;
     const remaining = selection.readyAt - clock();
@@ -654,15 +703,18 @@ export function createBot({
       next.clipUploads = row.data.clipUploads;
       next.fileLimitWarnings = row.data.fileLimitWarnings;
       next.clearedMaterialMessageIds = row.data.clearedMaterialMessageIds;
-      next.clientMaterials = next.files.length
+      next.clientMaterials = materialsEnabled && next.files.length
         ? { dueAt: epoch(), filesSent: 0, messageIds: [], notice: selection.notice }
         : null;
+      // Persist the unfinished screen with the date. setPanel clears it atomically.
+      if (!next.clientMaterials) next.reviewRetry = pendingReview(selection.notice);
     }
     if (!await store.save(row, next)) return;
     if (next.step === "review") {
       await discardPrompts(row.client_id, row.data.clientMaterials?.messageIds ?? []);
       await discardMaterialMessages({ ...row, data: next });
       if (next.clientMaterials) return queueClientMaterials(id);
+      return showCalendarReview({ ...row, version: row.version + 1, data: next });
     }
     await show(row.client_id, { notice: selection.notice, applicationId: row.id });
   }
@@ -756,17 +808,20 @@ export function createBot({
         if (!await store.save(row, data)) continue;
         return confirmChoice(query, { ...row, version: row.version + 1, data }, selection);
       }
-      if (submission && Number.isSafeInteger(performer)) {
-        draft.performerSummary = { recipientId: performer, dueAt: submission.now };
-        submission.skipOwnerDelivery = performer === owner || chatId === owner;
+      if (submission) {
+        draft.ownerRecipientId = owner;
+        if (Number.isSafeInteger(performer)) {
+          draft.performerSummary = { recipientId: performer, dueAt: submission.now };
+        }
+        submission.skipOwnerDelivery = sharesWorkingSummary(chatId, draft);
       }
-      if (submission) draft.ownerRecipientId = owner;
       if (!await store.save(row, draft, submission)) continue;
       await answer(query);
       if (submission) {
-        if (!submission.skipOwnerDelivery) await queueDelivery(row.id);
         await queueReceipt(row.id);
-        if (draft.performerSummary) await queuePerformerSummary(row.id);
+        const performerRecipient = draft.performerSummary?.recipientId;
+        if (performerRecipient != null && performerRecipient !== chatId) await queuePerformerSummary(row.id);
+        if (owner !== chatId && owner !== performerRecipient) await queueDelivery(row.id);
         return;
       }
       if (obsoletePackage) await discardPrompts(chatId, obsoletePackage.messageIds);
@@ -827,8 +882,9 @@ export function createBot({
       }
       const draft = row.data;
       if (clientMaterialsPending(draft)) return;
-      const item = draft.step === "files" || draft.step === "date" ? attachment(msg) : null;
-      const calendarUpload = draft.step === "date" && (item || msg.media_group_id);
+      const calendarAcceptsMaterials = draft.step === "date" && hasMaterialsStep(draft.answers.service, materialsEnabled);
+      const item = draft.step === "files" || calendarAcceptsMaterials ? attachment(msg) : null;
+      const calendarUpload = calendarAcceptsMaterials && (item || msg.media_group_id);
       if (draft.step !== "files" && msg.media_group_id) {
         const rejected = draft.clipUploads?.some((upload) => upload.id === `album:${msg.media_group_id}`
           && (upload.result === "overflow" || upload.result === "invalid"));
@@ -970,6 +1026,13 @@ export function createBot({
     };
   }
 
+  async function finishMaterialsAtReview(order, delivery, notice) {
+    const data = { ...order.data, reviewRetry: pendingReview(notice) };
+    if (!await store.finishClientMaterials(order, delivery, data)) return;
+    if (!delivery) await discardPrompts(order.client_id, order.data.clientMaterials.messageIds);
+    return showCalendarReview({ ...order, version: order.version + 1, data });
+  }
+
   async function deliverClientMaterials(input) {
     const id = input?.id;
     if (!positiveId(id)) return;
@@ -977,6 +1040,11 @@ export function createBot({
     if (!order) return;
     const chatId = order.client_id;
     const delivery = order.data.clientMaterials;
+    if (!materialsEnabled) {
+      if (order.data.step === "review") return finishMaterialsAtReview(order, null, delivery.notice);
+      if (await store.finishClientMaterials(order, null)) await show(chatId, { applicationId: id });
+      return;
+    }
     const restoring = order.data.step === "files" && delivery.restoreUploads;
     if (order.data.step !== "review" && !restoring) {
       // Older drafts could queue a package while leaving the materials step.
@@ -1045,11 +1113,13 @@ export function createBot({
       if (latest?.data.clientMaterials?.leaseUntil !== delivery.leaseUntil) return;
       order = latest;
     }
-    if (!await store.finishClientMaterials(order, next, draft)) return;
     if (unavailable) {
-      await discardPrompts(chatId, delivery.messageIds);
-      return show(chatId, { applicationId: id, notice: "Не удалось собрать пакет материалов. Вложения сохранены в анкете." });
+      return finishMaterialsAtReview(order, null, "Не удалось собрать пакет материалов. Вложения сохранены в анкете.");
     }
+    if (attempt.uncertain && !restoring) {
+      return finishMaterialsAtReview(order, next, "Доставка пакета не подтверждена. Вложения сохранены в анкете.");
+    }
+    if (!await store.finishClientMaterials(order, next, draft)) return;
     if (attempt.uncertain) {
       return show(chatId, { applicationId: id, notice: "Доставка пакета не подтверждена. Вложения сохранены в анкете." });
     }
@@ -1148,6 +1218,10 @@ export function createBot({
     const saved = await store.finishPerformerSummary(order, { ...next, dueAt: more ? epoch() : null },
       { chatId: delivery.recipientId, targetId: order.client_id, side: "owner", messages }, markupUpdated);
     if (saved && more) await queuePerformerSummary(id);
+    if (saved && order.due_at != null && delivery.messageId == null && next.messageId != null
+        && delivery.recipientId === (order.data.ownerRecipientId ?? owner)) {
+      await queueDelivery(id);
+    }
   }
 
   async function deliverReceipt(input) {
@@ -1193,24 +1267,34 @@ export function createBot({
     if (!await store.finishReceipt(order, receipt, { chatId, targetId, side: "client", messages })) return;
     if (receipt.dueAt != null) await queueReceipt(id, delay);
     // The summary stays in the chat when a client starts another order.
-    if (isSummary && messages.length && order.panel_id === receipt.reviewPanelId
-        && await store.setPanel(order, null, null, null)) {
-      await discardPrompts(chatId, [receipt.reviewPanelId, order.data.reviewImageId], receipt.reviewPanelId);
+    if (isSummary && messages.length) {
+      const delivery = order.data.performerSummary;
+      if (delivery?.recipientId === chatId && delivery.dueAt != null && delivery.messageId == null) {
+        await queuePerformerSummary(id);
+      } else if (chatId === (order.data.ownerRecipientId ?? owner)) {
+        await queueDelivery(id);
+      }
+      if (order.panel_id === receipt.reviewPanelId && await store.setPanel(order, null, null, null)) {
+        await discardPrompts(chatId, [receipt.reviewPanelId, order.data.reviewImageId], receipt.reviewPanelId);
+      }
     }
   }
 
   async function deliverOrder(input) {
     const id = input?.id;
     if (!positiveId(id)) return;
-    const order = await store.claim(id, epoch());
+    const order = await store.claim(id, epoch(), owner);
     if (!order) return;
-    const recipient = order.data.ownerRecipientId ?? owner;
-    if (order.client_id === recipient && order.data.performerSummary) {
-      await store.finishDelivery(order, { dueAt: null, summaryImagePending: false });
+    // Older submissions may still have a pending owner copy for the performer's chat.
+    if (order.summary_id == null && sharesWorkingSummary(order.client_id, order.data)) {
+      await store.finishDelivery(order, { dueAt: null });
       return;
     }
+    const recipient = order.data.ownerRecipientId ?? owner;
     let summaryId = order.summary_id;
-    let filesSent = order.files_sent;
+    const performerDelivery = order.data.performerSummary;
+    let filesSent = performerDelivery?.recipientId === recipient
+      ? Math.max(order.files_sent, performerDelivery.filesSent ?? 0) : order.files_sent;
     let groupSize = order.data.ownerMaterialGroupSize;
     const attempt = deliveryAttempt(order, "owner");
     const { ship } = attempt;
@@ -1263,7 +1347,7 @@ export function createBot({
   }
 
   async function deliverPendingOrders() {
-    for (const { id } of await store.due(epoch())) await queueDelivery(id);
+    for (const { id } of await store.due(epoch(), owner)) await queueDelivery(id);
   }
 
   async function deliverPendingReceipts() {
